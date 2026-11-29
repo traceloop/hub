@@ -36,6 +36,10 @@ impl ProviderService {
 
         let provider_type_string_for_db = request.provider_type.to_string();
 
+        request.config.validate().map_err(|e| {
+            ApiError::ValidationError(format!("Invalid {} config: {e}", request.provider_type))
+        })?;
+
         let mut config_json_value = serde_json::to_value(&request.config)?;
         // A new provider has no stored secret, so a redacted placeholder can't be resolved.
         SecretSpec::for_provider(&request.provider_type)
@@ -157,9 +161,11 @@ impl ProviderService {
 
         // Strict: fields that don't belong to this provider type (e.g. a VertexAI-shaped
         // config sent to an Anthropic provider) are rejected instead of silently dropped.
-        let config = ProviderConfig::from_json_strict(&provider_type, incoming).map_err(|e| {
-            ApiError::ValidationError(format!("Invalid {provider_type} config: {e}"))
-        })?;
+        let config = ProviderConfig::from_json_strict(&provider_type, incoming)
+            .and_then(|config| config.validate().map(|()| config))
+            .map_err(|e| {
+                ApiError::ValidationError(format!("Invalid {provider_type} config: {e}"))
+            })?;
         Ok(serde_json::to_value(&config)?)
     }
 

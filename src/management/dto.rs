@@ -219,6 +219,23 @@ impl ProviderConfig {
         Ok(config)
     }
 
+    /// Checks rules the field types alone don't enforce. Use for configs sent by API callers.
+    ///
+    /// Bedrock needs either both AWS keys or `use_iam_role: true`: the gateway has no other
+    /// way to authenticate, and fails when it builds the client for a config with neither.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Bedrock(c) = self {
+            let has_keys = c.aws_access_key_id.is_some() && c.aws_secret_access_key.is_some();
+            if !has_keys && c.use_iam_role != Some(true) {
+                return Err(
+                    "set both `aws_access_key_id` and `aws_secret_access_key`, or `use_iam_role: true`"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a copy with every literal secret value replaced by the redacted placeholder.
     pub fn redacted(&self) -> Self {
         let redact_opt = |s: &Option<SecretObject>| s.as_ref().map(SecretObject::redacted);

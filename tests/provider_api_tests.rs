@@ -1084,6 +1084,72 @@ async fn test_update_provider_omitted_secrets_are_removed() {
 }
 
 #[tokio::test]
+async fn test_bedrock_without_keys_or_iam_role_is_rejected() {
+    let (client, pool, _container) = setup_test_environment().await;
+
+    let create = |name: &'static str, config: serde_json::Value| {
+        client
+            .post("/api/v1/management/providers")
+            .json(&json!({"name": name, "provider_type": "bedrock", "config": config}))
+    };
+    let no_credentials = create("bedrock-none", json!({"region": "us-east-1"})).await;
+    assert_eq!(no_credentials.status_code(), StatusCode::BAD_REQUEST);
+    let one_key = create(
+        "bedrock-one-key",
+        json!({
+            "region": "us-east-1",
+            "aws_access_key_id": {"type": "literal", "value": "AKIA-real"}
+        }),
+    )
+    .await;
+    assert_eq!(one_key.status_code(), StatusCode::BAD_REQUEST);
+    let iam_role = create(
+        "bedrock-iam",
+        json!({"region": "us-east-1", "use_iam_role": true}),
+    )
+    .await;
+    assert_eq!(iam_role.status_code(), StatusCode::CREATED);
+
+    // An update that leaves the keys out would remove them.
+    let config = ProviderConfig::Bedrock(BedrockProviderConfig {
+        aws_access_key_id: Some(SecretObject::literal("AKIA-real".to_string())),
+        aws_secret_access_key: Some(SecretObject::literal("aws-secret".to_string())),
+        aws_session_token: None,
+        region: "us-east-1".to_string(),
+        use_iam_role: None,
+        inference_profile_id: None,
+    });
+    let created = create_provider(
+        &client,
+        "bedrock-keys",
+        ProviderType::Bedrock,
+        config.clone(),
+    )
+    .await;
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{}", created.id))
+        .json(&json!({"config": {"region": "eu-west-1"}}))
+        .await;
+    assert_eq!(put_response.status_code(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        stored_provider_config(&pool, created.id).await,
+        serde_json::to_value(&config).unwrap()
+    );
+
+    // Switching to the IAM role is still a valid way to drop them.
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{}", created.id))
+        .json(&json!({"config": {"region": "eu-west-1", "use_iam_role": true}}))
+        .await;
+    assert_eq!(
+        put_response.status_code(),
+        StatusCode::OK,
+        "{}",
+        put_response.text()
+    );
+}
+
+#[tokio::test]
 async fn test_update_provider_cannot_redirect_stored_secret() {
     let (client, pool, _container) = setup_test_environment().await;
     let config = ProviderConfig::OpenAI(OpenAIProviderConfig {
