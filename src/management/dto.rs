@@ -576,6 +576,30 @@ pub struct PipelineResponseDto {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The fields of a stored tracing config that [`TracingConfigDto`] has.
+///
+/// A row that doesn't parse (written outside the API) is not returned as stored: only
+/// `endpoint` and `api_key` are kept, and an `api_key` that isn't a [`SecretObject`] (e.g. a
+/// bare string) is replaced with the redacted placeholder, since redaction can't recognize it.
+fn known_tracing_fields(config: &serde_json::Value) -> serde_json::Value {
+    if let Ok(known) = serde_json::from_value::<TracingConfigDto>(config.clone())
+        .and_then(|config| serde_json::to_value(&config))
+    {
+        return known;
+    }
+    let mut known = serde_json::Map::new();
+    if let Some(endpoint) = config.get("endpoint") {
+        known.insert("endpoint".to_string(), endpoint.clone());
+    }
+    if let Some(api_key) = config.get("api_key") {
+        let api_key = serde_json::from_value::<SecretObject>(api_key.clone())
+            .and_then(|secret| serde_json::to_value(&secret))
+            .unwrap_or_else(|_| serde_json::Value::String(super::redaction::REDACTED.to_string()));
+        known.insert("api_key".to_string(), api_key);
+    }
+    serde_json::Value::Object(known)
+}
+
 impl From<PipelineDto> for PipelineResponseDto {
     fn from(dto: PipelineDto) -> Self {
         let plugins = dto
@@ -584,15 +608,9 @@ impl From<PipelineDto> for PipelineResponseDto {
             .map(|mut plugin| {
                 // Tracing writes reject fields the type does not have, so don't return
                 // ones a row stored before that check may hold: the client would send
-                // them back and the update would fail. A row that doesn't parse is
-                // returned as stored.
+                // them back and the update would fail.
                 if plugin.plugin_type == PluginType::Tracing {
-                    if let Ok(known) =
-                        serde_json::from_value::<TracingConfigDto>(plugin.config_data.clone())
-                            .and_then(|config| serde_json::to_value(&config))
-                    {
-                        plugin.config_data = known;
-                    }
+                    plugin.config_data = known_tracing_fields(&plugin.config_data);
                 }
                 super::redaction::redact_literal_secrets(&mut plugin.config_data);
                 plugin
@@ -760,6 +778,48 @@ mod tests {
         assert_eq!(
             pipeline.plugins[1].config_data,
             serde_json::json!({"models": [{"key": "a", "priority": 0, "weight": 1}]})
+        );
+    }
+
+    #[test]
+    fn test_unparseable_tracing_row_returns_only_known_fields() {
+        use crate::management::redaction::REDACTED;
+        // Neither row parses as `TracingConfigDto`.
+        let bare_string_key = serde_json::json!({
+            "endpoint": "http://trace",
+            "api_key": "tl_bare_secret",
+            "headers": {"x-key": "legacy"}
+        });
+        let missing_endpoint = serde_json::json!({
+            "api_key": {"type": "literal", "value": "tl_secret"},
+            "headers": {"x-key": "legacy"}
+        });
+        let pipeline = PipelineResponseDto::from(PipelineDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            pipeline_type: "chat".to_string(),
+            description: None,
+            plugins: [bare_string_key, missing_endpoint]
+                .into_iter()
+                .map(|config_data| PipelinePluginConfigDto {
+                    plugin_type: PluginType::Tracing,
+                    config_data,
+                    enabled: true,
+                    order_in_pipeline: 0,
+                })
+                .collect(),
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            serde_json::json!({"endpoint": "http://trace", "api_key": REDACTED})
+        );
+        assert_eq!(
+            pipeline.plugins[1].config_data,
+            serde_json::json!({"api_key": {"type": "literal", "value": REDACTED}})
         );
     }
     use serde_json::json;

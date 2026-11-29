@@ -971,17 +971,26 @@ async fn test_pipeline_get_then_put_round_trip_keeps_tracing_secrets() {
         .get(&format!("/api/v1/management/pipelines/{}", created.id))
         .await;
     let list_response = server.get("/api/v1/management/pipelines").await;
+    get_response.assert_status_ok();
+    list_response.assert_status_ok();
     for body in [get_response.text(), list_response.text()] {
         assert!(!body.contains("tl-real-secret"), "secret leaked: {body}");
     }
+    let listed = list_response
+        .json::<Vec<PipelineResponseDto>>()
+        .into_iter()
+        .find(|p| p.id == created.id)
+        .expect("created pipeline missing from list");
     let fetched: PipelineResponseDto = get_response.json();
-    assert_eq!(
-        fetched.plugins[0].config_data,
-        json!({
-            "endpoint": "http://trace.example.com/v1/traces",
-            "api_key": {"type": "literal", "value": REDACTED}
-        })
-    );
+    for pipeline in [&fetched, &listed] {
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            json!({
+                "endpoint": "http://trace.example.com/v1/traces",
+                "api_key": {"type": "literal", "value": REDACTED}
+            })
+        );
+    }
 
     // Fetch, modify, send back: the documented update flow.
     let mut plugins = fetched.plugins.clone();

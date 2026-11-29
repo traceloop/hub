@@ -39,13 +39,15 @@ fn is_literal_with_value(value: &Value) -> bool {
 pub fn redact_literal_secrets(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            if map.get("type").and_then(Value::as_str) == Some("literal")
-                && map.contains_key("value")
-            {
-                map.insert("value".to_string(), Value::String(REDACTED.to_string()));
-                return;
+            let literal = map.get("type").and_then(Value::as_str) == Some("literal");
+            for (key, child) in map.iter_mut() {
+                if literal && key == "value" {
+                    *child = Value::String(REDACTED.to_string());
+                } else {
+                    // Also the other keys of a literal: one may hold another literal.
+                    redact_literal_secrets(child);
+                }
             }
-            map.values_mut().for_each(redact_literal_secrets);
         }
         Value::Array(items) => items.iter_mut().for_each(redact_literal_secrets),
         _ => {}
@@ -121,6 +123,13 @@ impl SecretSpec {
     /// rejected too. Reads redact every literal by shape, so one stored in an undeclared
     /// field would come back as a placeholder that no later update could resolve.
     pub fn restore(&self, incoming: &mut Value, stored: Option<&Value>) -> Result<(), String> {
+        // The scan below only looks at the config's fields, not at the config itself.
+        if is_literal_with_value(incoming) {
+            return Err(
+                "`config` is a literal secret, which is only accepted in a secret field of this config"
+                    .to_string(),
+            );
+        }
         if let Some(map) = incoming.as_object_mut() {
             for field in self.secret_fields {
                 if !map.get(*field).is_some_and(is_redacted_placeholder) {
@@ -258,6 +267,30 @@ mod tests {
     }
 
     #[test]
+    fn redacts_literals_nested_inside_a_literal() {
+        let mut value = json!({
+            "auth": {
+                "type": "literal",
+                "value": "outer",
+                "fallback": {"type": "literal", "value": "sk-inner"},
+                "others": [{"type": "literal", "value": "sk-in-array"}],
+            },
+        });
+        redact_literal_secrets(&mut value);
+        assert_eq!(
+            value,
+            json!({
+                "auth": {
+                    "type": "literal",
+                    "value": REDACTED,
+                    "fallback": {"type": "literal", "value": REDACTED},
+                    "others": [{"type": "literal", "value": REDACTED}],
+                },
+            })
+        );
+    }
+
+    #[test]
     fn placeholder_keeps_stored_literal() {
         let stored = json!({
             "api_key": {"type": "literal", "value": "sk-secret"},
@@ -354,6 +387,15 @@ mod tests {
         SecretSpec::for_plugin(&PluginType::ModelRouter)
             .restore(&mut incoming, None)
             .unwrap();
+    }
+
+    #[test]
+    fn config_that_is_itself_a_literal_is_rejected() {
+        let mut incoming = json!({"type": "literal", "value": "s3cr3t", "level": "info"});
+        let err = SecretSpec::for_plugin(&PluginType::Logging)
+            .restore(&mut incoming, None)
+            .unwrap_err();
+        assert!(err.contains("`config`"), "{err}");
     }
 
     #[test]

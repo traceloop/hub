@@ -952,13 +952,21 @@ async fn test_provider_reads_redact_literal_but_store_real_secret() {
         .get(&format!("/api/v1/management/providers/{}", created.id))
         .await;
     let list_response = client.get("/api/v1/management/providers").await;
+    get_response.assert_status_ok();
+    list_response.assert_status_ok();
     for body in [get_response.text(), list_response.text()] {
         assert!(!body.contains("sk-real-secret"), "secret leaked: {body}");
     }
-    let fetched: ProviderResponse = get_response.json();
-    match fetched.config {
-        ProviderConfig::OpenAI(c) => assert_eq!(c.api_key, redacted_literal()),
-        other => panic!("Expected OpenAI config, got {other:?}"),
+    let listed = list_response
+        .json::<Vec<ProviderResponse>>()
+        .into_iter()
+        .find(|p| p.id == created.id)
+        .expect("created provider missing from list");
+    for fetched in [get_response.json::<ProviderResponse>(), listed] {
+        match fetched.config {
+            ProviderConfig::OpenAI(c) => assert_eq!(c.api_key, redacted_literal()),
+            other => panic!("Expected OpenAI config, got {other:?}"),
+        }
     }
 
     assert_eq!(
