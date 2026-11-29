@@ -236,14 +236,40 @@ impl<'de> serde::Deserialize<'de> for UpdateProviderRequest {
     }
 }
 
-// --- API Response DTO ---
+/// Removes top-level fields of a JSON object that hold a literal secret value
+/// (`{"type": "literal", "value": ...}`). References to secrets stored elsewhere
+/// (Kubernetes, environment variables) contain no secret material and are kept.
+fn remove_literal_secrets(value: &mut serde_json::Value) {
+    if let serde_json::Value::Object(map) = value {
+        map.retain(|_, v| {
+            !matches!(
+                serde_json::from_value::<SecretObject>(v.clone()),
+                Ok(SecretObject::Literal { .. })
+            )
+        });
+    }
+}
 
-/// Response payload representing a provider configuration.
-#[derive(Debug, Serialize, ToSchema, PartialEq, Clone)]
-pub struct ProviderResponse {
+impl ProviderConfig {
+    /// Serializes the config with every literal secret (e.g. an `api_key` given as a
+    /// literal value) removed. Used to build API responses so credentials are never
+    /// returned to callers.
+    pub fn without_literal_secrets(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        remove_literal_secrets(&mut value);
+        value
+    }
+}
+
+// --- Internal Provider DTO ---
+
+/// A provider configuration including its secrets. Internal use only (e.g. resolving
+/// credentials for the live gateway config) — never serialize this to API callers;
+/// convert it to [`ProviderResponse`] instead.
+#[derive(Debug, PartialEq, Clone)]
+pub struct ProviderDto {
     pub id: Uuid,
     pub name: String,
-    #[schema(value_type = String)]
     pub provider_type: ProviderType,
     pub config: ProviderConfig,
     pub enabled: bool,
@@ -251,73 +277,35 @@ pub struct ProviderResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-impl<'de> serde::Deserialize<'de> for ProviderResponse {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::Error;
+// --- API Response DTO ---
 
-        #[derive(serde::Deserialize)]
-        struct ProviderResponseHelper {
-            id: Uuid,
-            name: String,
-            provider_type: ProviderType,
-            config: serde_json::Value,
-            enabled: bool,
-            created_at: DateTime<Utc>,
-            updated_at: DateTime<Utc>,
+/// Response payload representing a provider configuration.
+/// Literal secret values (API keys, AWS credentials) are omitted from `config`.
+#[derive(Debug, Serialize, Deserialize, ToSchema, PartialEq, Clone)]
+pub struct ProviderResponse {
+    pub id: Uuid,
+    pub name: String,
+    #[schema(value_type = String)]
+    pub provider_type: ProviderType,
+    /// Provider configuration with literal secret values removed.
+    #[schema(value_type = Object)]
+    pub config: serde_json::Value,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<ProviderDto> for ProviderResponse {
+    fn from(dto: ProviderDto) -> Self {
+        Self {
+            id: dto.id,
+            name: dto.name,
+            provider_type: dto.provider_type,
+            config: dto.config.without_literal_secrets(),
+            enabled: dto.enabled,
+            created_at: dto.created_at,
+            updated_at: dto.updated_at,
         }
-
-        let helper = ProviderResponseHelper::deserialize(deserializer)?;
-
-        let config = match helper.provider_type {
-            ProviderType::OpenAI => {
-                let config: OpenAIProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize OpenAI config: {e}"))
-                    })?;
-                ProviderConfig::OpenAI(config)
-            }
-            ProviderType::Azure => {
-                let config: AzureProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Azure config: {e}"))
-                    })?;
-                ProviderConfig::Azure(config)
-            }
-            ProviderType::Anthropic => {
-                let config: AnthropicProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Anthropic config: {e}"))
-                    })?;
-                ProviderConfig::Anthropic(config)
-            }
-            ProviderType::Bedrock => {
-                let config: BedrockProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Bedrock config: {e}"))
-                    })?;
-                ProviderConfig::Bedrock(config)
-            }
-            ProviderType::VertexAI => {
-                let config: VertexAIProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize VertexAI config: {e}"))
-                    })?;
-                ProviderConfig::VertexAI(config)
-            }
-        };
-
-        Ok(ProviderResponse {
-            id: helper.id,
-            name: helper.name,
-            provider_type: helper.provider_type,
-            config,
-            enabled: helper.enabled,
-            created_at: helper.created_at,
-            updated_at: helper.updated_at,
-        })
     }
 }
 
@@ -528,9 +516,100 @@ pub struct PipelineResponseDto {
     pub updated_at: DateTime<Utc>,
 }
 
+impl PipelineResponseDto {
+    /// Removes literal secret values (e.g. the tracing plugin's `api_key`) from every
+    /// plugin's `config_data`. Apply before returning a pipeline to API callers.
+    pub fn without_literal_secrets(mut self) -> Self {
+        for plugin in &mut self.plugins {
+            remove_literal_secrets(&mut plugin.config_data);
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_provider_config_without_literal_secrets() {
+        let openai = ProviderConfig::OpenAI(OpenAIProviderConfig {
+            api_key: SecretObject::literal("sk-secret".to_string()),
+            organization_id: Some("org".to_string()),
+            base_url: None,
+        });
+        assert_eq!(
+            openai.without_literal_secrets(),
+            serde_json::json!({"organization_id": "org", "base_url": null})
+        );
+
+        // Only the literal is removed; env / k8s references are kept.
+        let bedrock = ProviderConfig::Bedrock(BedrockProviderConfig {
+            aws_access_key_id: Some(SecretObject::environment("AWS_KEY".to_string())),
+            aws_secret_access_key: Some(SecretObject::kubernetes(
+                "aws".to_string(),
+                "secret".to_string(),
+                None,
+            )),
+            aws_session_token: Some(SecretObject::literal("token".to_string())),
+            region: "us-east-1".to_string(),
+            use_iam_role: Some(false),
+            inference_profile_id: None,
+        });
+        assert_eq!(
+            bedrock.without_literal_secrets(),
+            serde_json::json!({
+                "aws_access_key_id": {"type": "environment", "variable_name": "AWS_KEY"},
+                "aws_secret_access_key": {"type": "kubernetes", "secret_name": "aws", "key": "secret"},
+                "region": "us-east-1",
+                "use_iam_role": false,
+                "inference_profile_id": null,
+            })
+        );
+    }
+
+    #[test]
+    fn test_pipeline_response_without_literal_secrets() {
+        let plugin = |config_data| PipelinePluginConfigDto {
+            plugin_type: PluginType::Tracing,
+            config_data,
+            enabled: true,
+            order_in_pipeline: 0,
+        };
+        let now = Utc::now();
+        let pipeline = PipelineResponseDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            pipeline_type: "chat".to_string(),
+            description: None,
+            plugins: vec![
+                plugin(serde_json::json!({
+                    "endpoint": "http://trace",
+                    "api_key": {"type": "literal", "value": "tl_secret"}
+                })),
+                plugin(serde_json::json!({
+                    "endpoint": "http://trace",
+                    "api_key": {"type": "environment", "variable_name": "TL_KEY"}
+                })),
+            ],
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        }
+        .without_literal_secrets();
+
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            serde_json::json!({"endpoint": "http://trace"})
+        );
+        assert_eq!(
+            pipeline.plugins[1].config_data,
+            serde_json::json!({
+                "endpoint": "http://trace",
+                "api_key": {"type": "environment", "variable_name": "TL_KEY"}
+            })
+        );
+    }
     use serde_json::json;
 
     #[test]

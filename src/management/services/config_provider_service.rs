@@ -12,7 +12,7 @@ use super::{
         LoggingConfigDto, ModelDefinitionResponse, ModelRouterConfigDto, PipelinePluginConfigDto,
         PipelineResponseDto,
         ProviderConfig, /*, OpenAIProviderConfig, AzureProviderConfig, BedrockProviderConfig*/
-        ProviderResponse, TracingConfigDto,
+        ProviderDto, TracingConfigDto,
     },
     model_definition_service::ModelDefinitionService,
     pipeline_service::PipelineService,
@@ -126,7 +126,7 @@ impl ConfigProviderService {
         Ok(gateway_config)
     }
 
-    async fn transform_provider_dto(&self, dto: ProviderResponse) -> Result<Provider> {
+    async fn transform_provider_dto(&self, dto: ProviderDto) -> Result<Provider> {
         let mut params = HashMap::new();
         let api_key_from_dto = match dto.config {
             ProviderConfig::OpenAI(c) => {

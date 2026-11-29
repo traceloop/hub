@@ -47,8 +47,8 @@ async fn create_provider_handler(
     Json(payload): Json<CreateProviderRequest>,
 ) -> Result<(StatusCode, Json<ProviderResponse>), ApiError> {
     let service = &app_state.provider_service;
-    let provider_response = service.create_provider(payload).await?;
-    Ok((StatusCode::CREATED, Json(provider_response)))
+    let provider = service.create_provider(payload).await?;
+    Ok((StatusCode::CREATED, Json(provider.into())))
 }
 
 #[utoipa::path(
@@ -65,8 +65,8 @@ async fn list_providers_handler(
     State(app_state): State<AppState>,
 ) -> Result<Json<Vec<ProviderResponse>>, ApiError> {
     let service = &app_state.provider_service;
-    let provider_responses = service.list_providers().await?;
-    Ok(Json(provider_responses))
+    let providers = service.list_providers().await?;
+    Ok(Json(providers.into_iter().map(Into::into).collect()))
 }
 
 #[utoipa::path(
@@ -88,8 +88,8 @@ async fn get_provider_handler(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ProviderResponse>, ApiError> {
     let service = &app_state.provider_service;
-    let provider_response = service.get_provider(id).await?;
-    Ok(Json(provider_response))
+    let provider = service.get_provider(id).await?;
+    Ok(Json(provider.into()))
 }
 
 #[utoipa::path(
@@ -115,8 +115,8 @@ async fn update_provider_handler(
     Json(payload): Json<UpdateProviderRequest>,
 ) -> Result<Json<ProviderResponse>, ApiError> {
     let service = &app_state.provider_service;
-    let provider_response = service.update_provider(id, payload).await?;
-    Ok(Json(provider_response))
+    let provider = service.update_provider(id, payload).await?;
+    Ok(Json(provider.into()))
 }
 
 #[utoipa::path(

@@ -190,7 +190,11 @@ async fn test_create_provider_success() {
         provider_response.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(provider_response.config, request_payload.config);
+    assert_eq!(
+        provider_response.config,
+        request_payload.config.without_literal_secrets()
+    );
+    assert!(provider_response.config.get("api_key").is_none());
     assert_eq!(provider_response.enabled, request_payload.enabled.unwrap());
     assert!(provider_response.id != Uuid::nil());
 
@@ -234,7 +238,10 @@ async fn test_create_vertexai_provider_success() {
         provider_response.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(provider_response.config, request_payload.config);
+    assert_eq!(
+        provider_response.config,
+        request_payload.config.without_literal_secrets()
+    );
     assert_eq!(provider_response.enabled, request_payload.enabled.unwrap());
     assert!(provider_response.id != Uuid::nil());
 
@@ -276,7 +283,10 @@ async fn test_create_vertexai_provider_with_api_key() {
         provider_response.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(provider_response.config, request_payload.config);
+    assert_eq!(
+        provider_response.config,
+        request_payload.config.without_literal_secrets()
+    );
     assert_eq!(provider_response.enabled, request_payload.enabled.unwrap());
 }
 
@@ -377,7 +387,10 @@ async fn test_get_provider_success() {
         fetched_provider.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(fetched_provider.config, request_payload.config);
+    assert_eq!(
+        fetched_provider.config,
+        request_payload.config.without_literal_secrets()
+    );
     assert_eq!(fetched_provider.enabled, request_payload.enabled.unwrap());
     assert_eq!(fetched_provider.created_at, created_provider.created_at);
     assert_eq!(fetched_provider.updated_at, created_provider.updated_at);
@@ -546,7 +559,10 @@ async fn test_update_provider_success() {
         updated_provider_response.provider_type,
         created_provider.provider_type
     );
-    assert_eq!(updated_provider_response.config, updated_config);
+    assert_eq!(
+        updated_provider_response.config,
+        updated_config.without_literal_secrets()
+    );
     assert_eq!(updated_provider_response.enabled, updated_enabled);
 
     assert_eq!(
@@ -822,23 +838,15 @@ async fn test_vertexai_provider_config_transformation() {
     let provider_response: ProviderResponse = response.json::<ProviderResponse>();
 
     // Verify the configuration was stored and retrieved correctly
-    if let ProviderConfig::VertexAI(config) = provider_response.config {
-        assert_eq!(
-            config.project_id,
-            Some("test-project-transform".to_string())
-        );
-        assert_eq!(config.location, Some("us-central1".to_string()));
-        assert_eq!(
-            config.credentials_path,
-            Some("/path/to/credentials.json".to_string())
-        );
-        assert_eq!(config.api_key, None);
-    } else {
-        panic!(
-            "Expected VertexAI config, got {:?}",
-            provider_response.config
-        );
-    }
+    assert_eq!(
+        provider_response.config,
+        serde_json::json!({
+            "project_id": "test-project-transform",
+            "location": "us-central1",
+            "credentials_path": "/path/to/credentials.json",
+            "api_key": null,
+        })
+    );
 }
 
 #[tokio::test]
@@ -867,18 +875,8 @@ async fn test_create_anthropic_provider_success() {
     assert_eq!(provider_response.provider_type, ProviderType::Anthropic);
     assert_eq!(provider_response.enabled, true);
 
-    // Verify the configuration was stored correctly
-    if let ProviderConfig::Anthropic(config) = provider_response.config {
-        assert_eq!(
-            config.api_key,
-            SecretObject::literal("test_anthropic_key".to_string())
-        );
-    } else {
-        panic!(
-            "Expected Anthropic config, got {:?}",
-            provider_response.config
-        );
-    }
+    // The API key must not be returned to callers
+    assert_eq!(provider_response.config, serde_json::json!({}));
 }
 
 #[tokio::test]
@@ -903,7 +901,10 @@ async fn test_create_openai_provider_with_base_url() {
     assert_eq!(response.status_code(), axum::http::StatusCode::CREATED);
 
     let provider_response: ProviderResponse = response.json::<ProviderResponse>();
-    assert_eq!(provider_response.config, request_payload.config);
+    assert_eq!(
+        provider_response.config,
+        request_payload.config.without_literal_secrets()
+    );
 
     // Verify the value persisted via GET
     let get_response = client
@@ -915,5 +916,8 @@ async fn test_create_openai_provider_with_base_url() {
     assert_eq!(get_response.status_code(), axum::http::StatusCode::OK);
 
     let fetched: ProviderResponse = get_response.json::<ProviderResponse>();
-    assert_eq!(fetched.config, request_payload.config);
+    assert_eq!(
+        fetched.config,
+        request_payload.config.without_literal_secrets()
+    );
 }

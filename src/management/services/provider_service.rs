@@ -6,8 +6,8 @@ use crate::management::{
     db::{models::Provider as DbProvider, repositories::provider_repository::ProviderRepository},
     dto::{
         AnthropicProviderConfig, AzureProviderConfig, BedrockProviderConfig, CreateProviderRequest,
-        OpenAIProviderConfig, ProviderConfig, ProviderResponse, ProviderType,
-        UpdateProviderRequest, VertexAIProviderConfig,
+        OpenAIProviderConfig, ProviderConfig, ProviderDto, ProviderType, UpdateProviderRequest,
+        VertexAIProviderConfig,
     },
     errors::ApiError,
 };
@@ -27,7 +27,7 @@ impl ProviderService {
     pub async fn create_provider(
         &self,
         request: CreateProviderRequest,
-    ) -> Result<ProviderResponse, ApiError> {
+    ) -> Result<ProviderDto, ApiError> {
         if self.repo.find_by_name(&request.name).await?.is_some() {
             return Err(ApiError::Conflict(format!(
                 "Provider with name '{}' already exists.",
@@ -43,23 +43,23 @@ impl ProviderService {
             .repo
             .create(&request, &provider_type_string_for_db, config_json_value)
             .await?;
-        Self::map_db_provider_to_response(db_provider)
+        Self::map_db_provider_to_dto(db_provider)
     }
 
-    pub async fn get_provider(&self, id: Uuid) -> Result<ProviderResponse, ApiError> {
+    pub async fn get_provider(&self, id: Uuid) -> Result<ProviderDto, ApiError> {
         let db_provider = self
             .repo
             .find_by_id(id)
             .await?
             .ok_or_else(|| ApiError::NotFound(format!("Provider with ID {id} not found.")))?;
-        Self::map_db_provider_to_response(db_provider)
+        Self::map_db_provider_to_dto(db_provider)
     }
 
-    pub async fn list_providers(&self) -> Result<Vec<ProviderResponse>, ApiError> {
+    pub async fn list_providers(&self) -> Result<Vec<ProviderDto>, ApiError> {
         let db_providers = self.repo.list().await?;
         db_providers
             .into_iter()
-            .map(Self::map_db_provider_to_response)
+            .map(Self::map_db_provider_to_dto)
             .collect()
     }
 
@@ -67,7 +67,7 @@ impl ProviderService {
         &self,
         id: Uuid,
         request: UpdateProviderRequest,
-    ) -> Result<ProviderResponse, ApiError> {
+    ) -> Result<ProviderDto, ApiError> {
         let existing_provider = self.repo.find_by_id(id).await?.ok_or_else(|| {
             ApiError::NotFound(format!("Provider with ID {id} not found to update."))
         })?;
@@ -99,7 +99,7 @@ impl ProviderService {
                 ))
             })?;
 
-        Self::map_db_provider_to_response(updated_db_provider)
+        Self::map_db_provider_to_dto(updated_db_provider)
     }
 
     pub async fn delete_provider(&self, id: Uuid) -> Result<(), ApiError> {
@@ -144,7 +144,7 @@ impl ProviderService {
         Ok(config_enum)
     }
 
-    fn map_db_provider_to_response(db_provider: DbProvider) -> Result<ProviderResponse, ApiError> {
+    fn map_db_provider_to_dto(db_provider: DbProvider) -> Result<ProviderDto, ApiError> {
         let provider_type_enum: ProviderType = db_provider.provider_type.parse().map_err(|e| {
             ApiError::InternalServerError(format!(
                 "Failed to parse provider_type '{}' from DB: {e}",
@@ -155,7 +155,7 @@ impl ProviderService {
         let config_enum =
             Self::deserialize_provider_config(&provider_type_enum, &db_provider.config_details)?;
 
-        Ok(ProviderResponse {
+        Ok(ProviderDto {
             id: db_provider.id,
             name: db_provider.name,
             provider_type: provider_type_enum,

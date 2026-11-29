@@ -624,16 +624,10 @@ async fn test_create_pipeline_with_tracing_plugin() {
     assert!(tracing_plugin.enabled);
     assert_eq!(tracing_plugin.order_in_pipeline, 1);
 
-    // Verify the config_data can be deserialized to TracingConfigDto
-    let tracing_config: TracingConfigDto =
-        serde_json::from_value(tracing_plugin.config_data.clone()).unwrap();
+    // The literal api_key must not be returned to callers
     assert_eq!(
-        tracing_config.endpoint,
-        "http://trace.example.com/v1/traces"
-    );
-    assert_eq!(
-        tracing_config.api_key,
-        SecretObject::literal("test-api-key".to_string())
+        tracing_plugin.config_data,
+        json!({"endpoint": "http://trace.example.com/v1/traces"})
     );
 }
 
@@ -918,15 +912,10 @@ async fn test_update_pipeline_with_logging_and_tracing() {
         .iter()
         .find(|p| p.plugin_type == PluginType::Tracing)
         .unwrap();
-    let tracing_config: TracingConfigDto =
-        serde_json::from_value(tracing_plugin.config_data.clone()).unwrap();
+    // The literal api_key must not be returned to callers
     assert_eq!(
-        tracing_config.endpoint,
-        "http://updated-trace.example.com/v1/traces"
-    );
-    assert_eq!(
-        tracing_config.api_key,
-        SecretObject::literal("updated-key".to_string())
+        tracing_plugin.config_data,
+        json!({"endpoint": "http://updated-trace.example.com/v1/traces"})
     );
 }
 
