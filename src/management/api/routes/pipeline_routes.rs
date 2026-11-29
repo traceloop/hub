@@ -111,7 +111,7 @@ async fn get_pipeline_by_name_handler(
         (status = 200, description = "Pipeline updated successfully", body = PipelineResponseDto),
         (status = 400, description = "Invalid request", body = ApiError),
         (status = 404, description = "Pipeline not found", body = ApiError),
-        (status = 409, description = "Conflict - pipeline name already exists", body = ApiError),
+        (status = 409, description = "Conflict - pipeline name already exists, or the pipeline was changed by another request since it was read (fetch it again and retry)", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError)
     ),
     tag = "Pipelines"

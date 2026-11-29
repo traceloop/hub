@@ -565,6 +565,18 @@ impl From<PipelineDto> for PipelineResponseDto {
             .plugins
             .into_iter()
             .map(|mut plugin| {
+                // Tracing writes reject fields the type does not have, so don't return
+                // ones a row stored before that check may hold: the client would send
+                // them back and the update would fail. A row that doesn't parse is
+                // returned as stored.
+                if plugin.plugin_type == PluginType::Tracing {
+                    if let Ok(known) =
+                        serde_json::from_value::<TracingConfigDto>(plugin.config_data.clone())
+                            .and_then(|config| serde_json::to_value(&config))
+                    {
+                        plugin.config_data = known;
+                    }
+                }
                 super::redaction::redact_literal_secrets(&mut plugin.config_data);
                 plugin
             })
@@ -684,6 +696,53 @@ mod tests {
                 "endpoint": "http://trace",
                 "api_key": {"type": "environment", "variable_name": "TL_KEY"}
             })
+        );
+    }
+
+    #[test]
+    fn test_pipeline_response_drops_unknown_tracing_fields() {
+        let now = Utc::now();
+        let plugin = |plugin_type, config_data| PipelinePluginConfigDto {
+            plugin_type,
+            config_data,
+            enabled: true,
+            order_in_pipeline: 0,
+        };
+        let pipeline = PipelineResponseDto::from(PipelineDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            pipeline_type: "chat".to_string(),
+            description: None,
+            plugins: vec![
+                plugin(
+                    PluginType::Tracing,
+                    serde_json::json!({
+                        "endpoint": "http://trace",
+                        "api_key": {"type": "literal", "value": "tl_secret"},
+                        "headers": {"x-key": {"type": "literal", "value": "legacy"}}
+                    }),
+                ),
+                // Lenient plugins keep the fields the gateway ignores.
+                plugin(
+                    PluginType::ModelRouter,
+                    serde_json::json!({"models": [{"key": "a", "priority": 0, "weight": 1}]}),
+                ),
+            ],
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        });
+
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            serde_json::json!({
+                "endpoint": "http://trace",
+                "api_key": {"type": "literal", "value": crate::management::redaction::REDACTED}
+            })
+        );
+        assert_eq!(
+            pipeline.plugins[1].config_data,
+            serde_json::json!({"models": [{"key": "a", "priority": 0, "weight": 1}]})
         );
     }
     use serde_json::json;

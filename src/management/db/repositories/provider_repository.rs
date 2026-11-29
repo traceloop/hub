@@ -111,7 +111,8 @@ impl ProviderRepository {
         enabled: Option<bool>,
         expected_updated_at: DateTime<Utc>,
     ) -> Result<Option<Provider>> {
-        sqlx::query_as::<_, Provider>(
+        query_as!(
+            Provider,
             r#"
             UPDATE hub_llmgateway_providers
             SET
@@ -122,12 +123,12 @@ impl ProviderRepository {
             WHERE id = $4 AND updated_at = $5
             RETURNING id, name, provider_type, config_details, enabled, created_at, updated_at
             "#,
+            name,
+            config_details,
+            enabled,
+            id,
+            expected_updated_at
         )
-        .bind(name)
-        .bind(config_details)
-        .bind(enabled)
-        .bind(id)
-        .bind(expected_updated_at)
         .fetch_optional(&self.pool)
         .await
     }

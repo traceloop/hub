@@ -1065,6 +1065,83 @@ async fn test_pipeline_plugin_config_rejects_unknown_fields() {
 }
 
 #[tokio::test]
+async fn test_legacy_tracing_row_with_unknown_fields_round_trips() {
+    let (server, pool, _container) = setup_test_environment().await;
+
+    let created: PipelineResponseDto = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Legacy Tracing Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat",
+            "plugins": [{
+                "plugin_type": "tracing",
+                "config_data": {
+                    "endpoint": "http://trace.example.com",
+                    "api_key": {"type": "literal", "value": "tl-real-secret"}
+                }
+            }]
+        }))
+        .await
+        .json();
+
+    // A row stored before unknown fields were rejected on write.
+    sqlx::query(
+        "UPDATE hub_llmgateway_pipeline_plugin_configs SET config_data = $1 WHERE pipeline_id = $2",
+    )
+    .bind(json!({
+        "endpoint": "http://trace.example.com",
+        "api_key": {"type": "literal", "value": "tl-real-secret"},
+        "headers": {"authorization": {"type": "literal", "value": "legacy-secret"}}
+    }))
+    .bind(created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let url = format!("/api/v1/management/pipelines/{}", created.id);
+    let get_response = server.get(&url).await;
+    assert!(!get_response.text().contains("headers"));
+    assert!(!get_response.text().contains("legacy-secret"));
+    let fetched: PipelineResponseDto = get_response.json();
+
+    // Fetch, modify, send back must work, and it drops the unknown field from the row.
+    let mut plugins = fetched.plugins;
+    plugins[0].order_in_pipeline = 3;
+    let put_response = server.put(&url).json(&json!({"plugins": plugins})).await;
+    put_response.assert_status_ok();
+    assert_eq!(
+        stored_plugin_config(&pool, created.id, "tracing").await,
+        json!({
+            "endpoint": "http://trace.example.com",
+            "api_key": {"type": "literal", "value": "tl-real-secret"}
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_plugin_without_secret_fields_rejects_literal_secret() {
+    let (server, _pool, _container) = setup_test_environment().await;
+
+    // Reads redact every literal, so one stored here could never be sent back.
+    let response = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Literal In Logging Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat",
+            "plugins": [{
+                "plugin_type": "logging",
+                "config_data": {
+                    "level": "info",
+                    "auth": {"type": "literal", "value": "sk-secret"}
+                }
+            }]
+        }))
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
+    assert!(response.text().contains("config.auth"));
+}
+
+#[tokio::test]
 async fn test_stale_pipeline_update_is_rejected() {
     use hub_lib::management::db::repositories::pipeline_repository::PipelineRepository;
     use hub_lib::management::errors::ApiError;

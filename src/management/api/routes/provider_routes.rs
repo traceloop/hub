@@ -103,7 +103,7 @@ async fn get_provider_handler(
         (status = 200, description = "Provider updated successfully", body = ProviderResponse),
         (status = 400, description = "Invalid request", body = ApiError),
         (status = 404, description = "Provider not found", body = ApiError),
-        (status = 409, description = "Conflict - provider name already exists", body = ApiError),
+        (status = 409, description = "Conflict - provider name already exists, or the provider was changed by another request since it was read (fetch it again and retry)", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError)
     ),
     tag = "Providers"

@@ -101,12 +101,18 @@ impl ProviderService {
                 request.enabled,
                 existing_provider.updated_at,
             )
-            .await?
-            .ok_or_else(|| {
+            .await?;
+
+        let Some(updated_db_provider) = updated_db_provider else {
+            // No row matched: it was either deleted or changed since we read it.
+            return Err(if self.repo.find_by_id(id).await?.is_none() {
+                ApiError::NotFound(format!("Provider with ID {id} not found to update."))
+            } else {
                 ApiError::Conflict(format!(
                     "Provider with ID {id} was changed by another request; fetch it again and retry."
                 ))
-            })?;
+            });
+        };
 
         Self::map_db_provider_to_dto(updated_db_provider)
     }

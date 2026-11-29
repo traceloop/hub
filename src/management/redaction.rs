@@ -6,10 +6,11 @@
 //! [`REDACTED`]. Secret references (`kubernetes`, `environment`) carry no secret material
 //! and are returned as-is.
 //!
-//! On write, each config type declares where its secrets live ([`SecretSpec`]). A
-//! [`REDACTED`] placeholder is only accepted in one of those fields, and only means "keep
-//! the stored literal". Everything else in the request replaces what is stored, so a field
-//! that is left out is removed.
+//! On write, each config type declares where its secrets live ([`SecretSpec`]). A literal
+//! secret is only accepted in one of those fields, so reads never redact something a write
+//! would not take back. There, a [`REDACTED`] placeholder means "keep the stored literal".
+//! Everything else in the request replaces what is stored, so a field that is left out is
+//! removed.
 
 use serde_json::Value;
 
@@ -24,6 +25,11 @@ fn is_literal(value: &Value) -> bool {
 
 fn is_redacted_placeholder(value: &Value) -> bool {
     is_literal(value) && value.get("value").and_then(Value::as_str) == Some(REDACTED)
+}
+
+/// The shape reads redact: a literal that carries a `value`.
+fn is_literal_with_value(value: &Value) -> bool {
+    is_literal(value) && value.get("value").is_some()
 }
 
 /// Replaces the `value` of every literal secret in `value`, at any depth, with [`REDACTED`].
@@ -108,9 +114,12 @@ impl SecretSpec {
     /// Resolves [`REDACTED`] placeholders in `incoming` against the `stored` config (if any).
     ///
     /// A placeholder in a declared secret field is replaced with the stored literal. It is
-    /// rejected when there is no stored literal to keep, when a destination field changes in
-    /// the same request, or when it appears anywhere else in the config, so the placeholder
-    /// itself is never persisted as a credential.
+    /// rejected when there is no stored literal to keep or when a destination field changes
+    /// in the same request.
+    ///
+    /// A literal secret (placeholder or not) anywhere outside the declared secret fields is
+    /// rejected too. Reads redact every literal by shape, so one stored in an undeclared
+    /// field would come back as a placeholder that no later update could resolve.
     pub fn restore(&self, incoming: &mut Value, stored: Option<&Value>) -> Result<(), String> {
         if let Some(map) = incoming.as_object_mut() {
             for field in self.secret_fields {
@@ -140,27 +149,35 @@ impl SecretSpec {
             }
         }
 
-        match find_placeholder(incoming, "config") {
+        let undeclared = match incoming {
+            // The declared fields were handled above; a literal there is a real secret.
+            Value::Object(map) => map
+                .iter()
+                .filter(|(key, _)| !self.secret_fields.contains(&key.as_str()))
+                .find_map(|(key, child)| find_literal(child, &format!("config.{key}"))),
+            other => find_literal(other, "config"),
+        };
+        match undeclared {
             Some(path) => Err(format!(
-                "`{path}` holds the redacted placeholder, which is only accepted in a secret field of this config; send the actual value"
+                "`{path}` holds a literal secret, which is only accepted in a secret field of this config; remove it"
             )),
             None => Ok(()),
         }
     }
 }
 
-fn find_placeholder(value: &Value, path: &str) -> Option<String> {
-    if is_redacted_placeholder(value) {
+fn find_literal(value: &Value, path: &str) -> Option<String> {
+    if is_literal_with_value(value) {
         return Some(path.to_string());
     }
     match value {
         Value::Object(map) => map
             .iter()
-            .find_map(|(key, child)| find_placeholder(child, &format!("{path}.{key}"))),
+            .find_map(|(key, child)| find_literal(child, &format!("{path}.{key}"))),
         Value::Array(items) => items
             .iter()
             .enumerate()
-            .find_map(|(i, child)| find_placeholder(child, &format!("{path}[{i}]"))),
+            .find_map(|(i, child)| find_literal(child, &format!("{path}[{i}]"))),
         _ => None,
     }
 }
@@ -318,6 +335,25 @@ mod tests {
         });
         let err = OPENAI.restore(&mut incoming, Some(&stored)).unwrap_err();
         assert!(err.contains("config.exporters[0].key"), "{err}");
+    }
+
+    #[test]
+    fn literal_outside_secret_fields_is_rejected_even_without_placeholder() {
+        // A plugin with no secret fields must not store something reads would redact.
+        let mut incoming = json!({
+            "models": [{"key": "a", "priority": 0}],
+            "auth": {"type": "literal", "value": "sk-secret"},
+        });
+        let err = SecretSpec::for_plugin(&PluginType::ModelRouter)
+            .restore(&mut incoming, None)
+            .unwrap_err();
+        assert!(err.contains("config.auth"), "{err}");
+
+        // Not the redacted shape, so reads leave it alone and writes accept it.
+        let mut incoming = json!({"models": [], "mode": {"type": "literal"}});
+        SecretSpec::for_plugin(&PluginType::ModelRouter)
+            .restore(&mut incoming, None)
+            .unwrap();
     }
 
     #[test]

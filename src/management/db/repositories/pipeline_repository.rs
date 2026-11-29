@@ -242,15 +242,16 @@ impl PipelineRepository {
 
         // Lock the row so concurrent updates run one at a time, then check it is still the
         // version the caller validated against (its plugins hold the stored secrets).
-        let current_pipeline = sqlx::query_as::<_, Pipeline>(
+        let current_pipeline = sqlx::query_as!(
+            Pipeline,
             r#"
             SELECT id, name, pipeline_type, description, enabled, created_at, updated_at
             FROM hub_llmgateway_pipelines
             WHERE id = $1
             FOR UPDATE
             "#,
+            id
         )
-        .bind(id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ApiError::from)?
