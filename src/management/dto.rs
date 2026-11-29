@@ -189,75 +189,76 @@ impl<'de> serde::Deserialize<'de> for CreateProviderRequest {
 }
 
 /// Request payload for updating an existing provider configuration.
-#[derive(Serialize, Debug, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct UpdateProviderRequest {
     /// A new unique, user-friendly name for this provider configuration.
     pub name: Option<String>,
-    /// The new specific configuration details. The 'type' within this config
-    /// must match the existing provider's type.
-    pub config: Option<ProviderConfig>,
+    /// The new configuration, replacing the stored one. It is validated against the existing
+    /// provider's type. Secret fields that are left out, or that hold the `"<Redacted>"`
+    /// placeholder returned by reads, keep their stored value; send `null` to clear an
+    /// optional secret.
+    #[schema(value_type = Option<ProviderConfig>)]
+    pub config: Option<serde_json::Value>,
     /// Whether this provider configuration should be enabled.
     pub enabled: Option<bool>,
 }
 
-impl<'de> serde::Deserialize<'de> for UpdateProviderRequest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::Error;
-
-        #[derive(serde::Deserialize)]
-        struct UpdateProviderRequestHelper {
-            name: Option<String>,
-            config: Option<serde_json::Value>,
-            enabled: Option<bool>,
+impl SecretObject {
+    /// Returns a copy safe to return to API callers: a literal's value is replaced with
+    /// [`REDACTED`](super::redaction::REDACTED); references are returned as-is.
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::Literal { encrypted, .. } => Self::Literal {
+                value: super::redaction::REDACTED.to_string(),
+                encrypted: *encrypted,
+            },
+            other => other.clone(),
         }
-
-        let helper = UpdateProviderRequestHelper::deserialize(deserializer)?;
-
-        // For update requests, we can't determine the provider type from the request alone
-        // So we'll just store the config as a raw value and let the service layer handle it
-        let config = helper
-            .config
-            .map(|config_value| {
-                // We'll try to deserialize as untagged enum, but this might still have ambiguity
-                // The service layer should handle this by using the existing provider's type
-                serde_json::from_value(config_value)
-                    .map_err(|e| D::Error::custom(format!("Failed to deserialize config: {e}")))
-            })
-            .transpose()?;
-
-        Ok(UpdateProviderRequest {
-            name: helper.name,
-            config,
-            enabled: helper.enabled,
-        })
-    }
-}
-
-/// Removes top-level fields of a JSON object that hold a literal secret value
-/// (`{"type": "literal", "value": ...}`). References to secrets stored elsewhere
-/// (Kubernetes, environment variables) contain no secret material and are kept.
-fn remove_literal_secrets(value: &mut serde_json::Value) {
-    if let serde_json::Value::Object(map) = value {
-        map.retain(|_, v| {
-            !matches!(
-                serde_json::from_value::<SecretObject>(v.clone()),
-                Ok(SecretObject::Literal { .. })
-            )
-        });
     }
 }
 
 impl ProviderConfig {
-    /// Serializes the config with every literal secret (e.g. an `api_key` given as a
-    /// literal value) removed. Used to build API responses so credentials are never
-    /// returned to callers.
-    pub fn without_literal_secrets(&self) -> serde_json::Value {
-        let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
-        remove_literal_secrets(&mut value);
-        value
+    /// Deserializes a config using the provider's type, avoiding the ambiguity of the
+    /// untagged enum (e.g. `{}` would otherwise parse as VertexAI).
+    pub fn from_json(
+        provider_type: &ProviderType,
+        value: serde_json::Value,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(match provider_type {
+            ProviderType::OpenAI => Self::OpenAI(serde_json::from_value(value)?),
+            ProviderType::Azure => Self::Azure(serde_json::from_value(value)?),
+            ProviderType::Anthropic => Self::Anthropic(serde_json::from_value(value)?),
+            ProviderType::Bedrock => Self::Bedrock(serde_json::from_value(value)?),
+            ProviderType::VertexAI => Self::VertexAI(serde_json::from_value(value)?),
+        })
+    }
+
+    /// Returns a copy with every literal secret value replaced by the redacted placeholder.
+    pub fn redacted(&self) -> Self {
+        let redact_opt = |s: &Option<SecretObject>| s.as_ref().map(SecretObject::redacted);
+        match self {
+            Self::OpenAI(c) => Self::OpenAI(OpenAIProviderConfig {
+                api_key: c.api_key.redacted(),
+                ..c.clone()
+            }),
+            Self::Azure(c) => Self::Azure(AzureProviderConfig {
+                api_key: c.api_key.redacted(),
+                ..c.clone()
+            }),
+            Self::Anthropic(c) => Self::Anthropic(AnthropicProviderConfig {
+                api_key: c.api_key.redacted(),
+            }),
+            Self::Bedrock(c) => Self::Bedrock(BedrockProviderConfig {
+                aws_access_key_id: redact_opt(&c.aws_access_key_id),
+                aws_secret_access_key: redact_opt(&c.aws_secret_access_key),
+                aws_session_token: redact_opt(&c.aws_session_token),
+                ..c.clone()
+            }),
+            Self::VertexAI(c) => Self::VertexAI(VertexAIProviderConfig {
+                api_key: redact_opt(&c.api_key),
+                ..c.clone()
+            }),
+        }
     }
 }
 
@@ -280,16 +281,16 @@ pub struct ProviderDto {
 // --- API Response DTO ---
 
 /// Response payload representing a provider configuration.
-/// Literal secret values (API keys, AWS credentials) are omitted from `config`.
-#[derive(Debug, Serialize, Deserialize, ToSchema, PartialEq, Clone)]
+/// Literal secret values (API keys, AWS credentials) in `config` are replaced with
+/// `"<Redacted>"`; secret references (kubernetes, environment) are returned as-is.
+#[derive(Debug, Serialize, ToSchema, PartialEq, Clone)]
 pub struct ProviderResponse {
     pub id: Uuid,
     pub name: String,
     #[schema(value_type = String)]
     pub provider_type: ProviderType,
-    /// Provider configuration with literal secret values removed.
-    #[schema(value_type = Object)]
-    pub config: serde_json::Value,
+    /// Provider configuration. Literal secret values are returned as `"<Redacted>"`.
+    pub config: ProviderConfig,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -301,11 +302,50 @@ impl From<ProviderDto> for ProviderResponse {
             id: dto.id,
             name: dto.name,
             provider_type: dto.provider_type,
-            config: dto.config.without_literal_secrets(),
+            config: dto.config.redacted(),
             enabled: dto.enabled,
             created_at: dto.created_at,
             updated_at: dto.updated_at,
         }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ProviderResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+
+        #[derive(serde::Deserialize)]
+        struct ProviderResponseHelper {
+            id: Uuid,
+            name: String,
+            provider_type: ProviderType,
+            config: serde_json::Value,
+            enabled: bool,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+        }
+
+        let helper = ProviderResponseHelper::deserialize(deserializer)?;
+        let config =
+            ProviderConfig::from_json(&helper.provider_type, helper.config).map_err(|e| {
+                D::Error::custom(format!(
+                    "Failed to deserialize {} config: {e}",
+                    helper.provider_type
+                ))
+            })?;
+
+        Ok(ProviderResponse {
+            id: helper.id,
+            name: helper.name,
+            provider_type: helper.provider_type,
+            config,
+            enabled: helper.enabled,
+            created_at: helper.created_at,
+            updated_at: helper.updated_at,
+        })
     }
 }
 
@@ -503,27 +543,56 @@ pub struct UpdatePipelineRequestDto {
     pub enabled: Option<bool>,
 }
 
+/// A pipeline including the secrets in its plugin configs. Internal use only (e.g. resolving
+/// credentials for the live gateway config) — never serialize this to API callers;
+/// convert it to [`PipelineResponseDto`] instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineDto {
+    pub id: Uuid,
+    pub name: String,
+    pub pipeline_type: String,
+    pub description: Option<String>,
+    pub plugins: Vec<PipelinePluginConfigDto>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Response payload representing a pipeline.
+/// Literal secret values in plugin `config_data` (e.g. the tracing plugin's `api_key`) are
+/// replaced with `"<Redacted>"`; secret references (kubernetes, environment) are returned as-is.
 #[derive(Debug, Serialize, Deserialize, Clone, ToSchema, PartialEq)]
 pub struct PipelineResponseDto {
     pub id: Uuid,
     pub name: String,
     pub pipeline_type: String,
     pub description: Option<String>,
-    pub plugins: Vec<PipelinePluginConfigDto>, // For simplicity, returning the same DTO used in create/update. Could be a different one if needed.
+    pub plugins: Vec<PipelinePluginConfigDto>,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
-impl PipelineResponseDto {
-    /// Removes literal secret values (e.g. the tracing plugin's `api_key`) from every
-    /// plugin's `config_data`. Apply before returning a pipeline to API callers.
-    pub fn without_literal_secrets(mut self) -> Self {
-        for plugin in &mut self.plugins {
-            remove_literal_secrets(&mut plugin.config_data);
+impl From<PipelineDto> for PipelineResponseDto {
+    fn from(dto: PipelineDto) -> Self {
+        let plugins = dto
+            .plugins
+            .into_iter()
+            .map(|mut plugin| {
+                super::redaction::redact_literal_secrets(&mut plugin.config_data);
+                plugin
+            })
+            .collect();
+        Self {
+            id: dto.id,
+            name: dto.name,
+            pipeline_type: dto.pipeline_type,
+            description: dto.description,
+            plugins,
+            enabled: dto.enabled,
+            created_at: dto.created_at,
+            updated_at: dto.updated_at,
         }
-        self
     }
 }
 
@@ -532,44 +601,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_provider_config_without_literal_secrets() {
-        let openai = ProviderConfig::OpenAI(OpenAIProviderConfig {
+    fn test_provider_response_redacts_literal_secrets() {
+        let dto = |config| ProviderDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            provider_type: ProviderType::Bedrock,
+            config,
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let redacted = SecretObject::literal(crate::management::redaction::REDACTED.to_string());
+
+        let openai = ProviderResponse::from(dto(ProviderConfig::OpenAI(OpenAIProviderConfig {
             api_key: SecretObject::literal("sk-secret".to_string()),
             organization_id: Some("org".to_string()),
             base_url: None,
-        });
+        })));
         assert_eq!(
-            openai.without_literal_secrets(),
-            serde_json::json!({"organization_id": "org", "base_url": null})
+            openai.config,
+            ProviderConfig::OpenAI(OpenAIProviderConfig {
+                api_key: redacted.clone(),
+                organization_id: Some("org".to_string()),
+                base_url: None,
+            })
+        );
+        assert!(
+            !serde_json::to_string(&openai)
+                .unwrap()
+                .contains("sk-secret")
         );
 
-        // Only the literal is removed; env / k8s references are kept.
-        let bedrock = ProviderConfig::Bedrock(BedrockProviderConfig {
-            aws_access_key_id: Some(SecretObject::environment("AWS_KEY".to_string())),
-            aws_secret_access_key: Some(SecretObject::kubernetes(
-                "aws".to_string(),
-                "secret".to_string(),
-                None,
-            )),
+        // Only literals are redacted; env / k8s references are kept.
+        let env = SecretObject::environment("AWS_KEY".to_string());
+        let k8s = SecretObject::kubernetes("aws".to_string(), "secret".to_string(), None);
+        let bedrock = ProviderResponse::from(dto(ProviderConfig::Bedrock(BedrockProviderConfig {
+            aws_access_key_id: Some(env.clone()),
+            aws_secret_access_key: Some(k8s.clone()),
             aws_session_token: Some(SecretObject::literal("token".to_string())),
             region: "us-east-1".to_string(),
             use_iam_role: Some(false),
             inference_profile_id: None,
-        });
+        })));
         assert_eq!(
-            bedrock.without_literal_secrets(),
-            serde_json::json!({
-                "aws_access_key_id": {"type": "environment", "variable_name": "AWS_KEY"},
-                "aws_secret_access_key": {"type": "kubernetes", "secret_name": "aws", "key": "secret"},
-                "region": "us-east-1",
-                "use_iam_role": false,
-                "inference_profile_id": null,
+            bedrock.config,
+            ProviderConfig::Bedrock(BedrockProviderConfig {
+                aws_access_key_id: Some(env),
+                aws_secret_access_key: Some(k8s),
+                aws_session_token: Some(redacted),
+                region: "us-east-1".to_string(),
+                use_iam_role: Some(false),
+                inference_profile_id: None,
             })
         );
     }
 
     #[test]
-    fn test_pipeline_response_without_literal_secrets() {
+    fn test_pipeline_response_redacts_literal_secrets() {
         let plugin = |config_data| PipelinePluginConfigDto {
             plugin_type: PluginType::Tracing,
             config_data,
@@ -577,7 +665,7 @@ mod tests {
             order_in_pipeline: 0,
         };
         let now = Utc::now();
-        let pipeline = PipelineResponseDto {
+        let pipeline = PipelineResponseDto::from(PipelineDto {
             id: Uuid::nil(),
             name: "p".to_string(),
             pipeline_type: "chat".to_string(),
@@ -595,12 +683,14 @@ mod tests {
             enabled: true,
             created_at: now,
             updated_at: now,
-        }
-        .without_literal_secrets();
+        });
 
         assert_eq!(
             pipeline.plugins[0].config_data,
-            serde_json::json!({"endpoint": "http://trace"})
+            serde_json::json!({
+                "endpoint": "http://trace",
+                "api_key": {"type": "literal", "value": crate::management::redaction::REDACTED}
+            })
         );
         assert_eq!(
             pipeline.plugins[1].config_data,

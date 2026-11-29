@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use super::{
     super::dto::{
-        LoggingConfigDto, ModelDefinitionResponse, ModelRouterConfigDto, PipelinePluginConfigDto,
-        PipelineResponseDto,
+        LoggingConfigDto, ModelDefinitionResponse, ModelRouterConfigDto, PipelineDto,
+        PipelinePluginConfigDto,
         ProviderConfig, /*, OpenAIProviderConfig, AzureProviderConfig, BedrockProviderConfig*/
         ProviderDto, TracingConfigDto,
     },
@@ -237,7 +237,7 @@ impl ConfigProviderService {
         })
     }
 
-    async fn transform_pipeline_dto(&self, dto: PipelineResponseDto) -> Result<Pipeline> {
+    async fn transform_pipeline_dto(&self, dto: PipelineDto) -> Result<Pipeline> {
         let core_pipeline_type = match dto.pipeline_type.to_lowercase().as_str() {
             "chat" => PipelineType::Chat,
             "completion" => PipelineType::Completion,

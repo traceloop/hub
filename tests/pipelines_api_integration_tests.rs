@@ -21,6 +21,7 @@ use hub_lib::management::{
     },
     errors::ApiError,
     management_api_bundle,
+    redaction::REDACTED,
 };
 use serde_json::json;
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions, types::Uuid};
@@ -627,7 +628,10 @@ async fn test_create_pipeline_with_tracing_plugin() {
     // The literal api_key must not be returned to callers
     assert_eq!(
         tracing_plugin.config_data,
-        json!({"endpoint": "http://trace.example.com/v1/traces"})
+        json!({
+            "endpoint": "http://trace.example.com/v1/traces",
+            "api_key": {"type": "literal", "value": REDACTED}
+        })
     );
 }
 
@@ -915,8 +919,134 @@ async fn test_update_pipeline_with_logging_and_tracing() {
     // The literal api_key must not be returned to callers
     assert_eq!(
         tracing_plugin.config_data,
-        json!({"endpoint": "http://updated-trace.example.com/v1/traces"})
+        json!({
+            "endpoint": "http://updated-trace.example.com/v1/traces",
+            "api_key": {"type": "literal", "value": REDACTED}
+        })
     );
+}
+
+async fn stored_plugin_config(
+    pool: &PgPool,
+    pipeline_id: Uuid,
+    plugin_type: &str,
+) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT config_data FROM hub_llmgateway_pipeline_plugin_configs WHERE pipeline_id = $1 AND plugin_type = $2",
+    )
+    .bind(pipeline_id)
+    .bind(plugin_type)
+    .fetch_one(pool)
+    .await
+    .expect("Failed to fetch plugin config from DB")
+}
+
+#[tokio::test]
+async fn test_pipeline_get_then_put_round_trip_keeps_tracing_secrets() {
+    let (server, pool, _container) = setup_test_environment().await;
+
+    // Includes a nested literal: plugin config_data is free-form.
+    let tracing_config = json!({
+        "endpoint": "http://trace.example.com/v1/traces",
+        "api_key": {"type": "literal", "value": "tl-real-secret"},
+        "headers": {"x-auth": {"type": "literal", "value": "nested-real-secret"}}
+    });
+    let pipeline_req = CreatePipelineRequestDto {
+        name: format!("Round Trip Pipeline {}", Uuid::new_v4()),
+        pipeline_type: "chat".to_string(),
+        description: None,
+        plugins: vec![PipelinePluginConfigDto {
+            plugin_type: PluginType::Tracing,
+            config_data: tracing_config.clone(),
+            enabled: true,
+            order_in_pipeline: 1,
+        }],
+        enabled: true,
+    };
+    let created: PipelineResponseDto = server
+        .post("/api/v1/management/pipelines")
+        .json(&pipeline_req)
+        .await
+        .json();
+
+    // Reads redact every literal, including nested ones.
+    let get_response = server
+        .get(&format!("/api/v1/management/pipelines/{}", created.id))
+        .await;
+    let list_response = server.get("/api/v1/management/pipelines").await;
+    for body in [get_response.text(), list_response.text()] {
+        assert!(!body.contains("tl-real-secret"), "secret leaked: {body}");
+        assert!(
+            !body.contains("nested-real-secret"),
+            "secret leaked: {body}"
+        );
+    }
+    let fetched: PipelineResponseDto = get_response.json();
+    assert_eq!(
+        fetched.plugins[0].config_data,
+        json!({
+            "endpoint": "http://trace.example.com/v1/traces",
+            "api_key": {"type": "literal", "value": REDACTED},
+            "headers": {"x-auth": {"type": "literal", "value": REDACTED}}
+        })
+    );
+
+    // Fetch, modify, send back: the documented update flow.
+    let mut plugins = fetched.plugins.clone();
+    plugins[0].order_in_pipeline = 5;
+    let put_response = server
+        .put(&format!("/api/v1/management/pipelines/{}", created.id))
+        .json(&UpdatePipelineRequestDto {
+            name: None,
+            pipeline_type: None,
+            description: None,
+            plugins: Some(plugins),
+            enabled: None,
+        })
+        .await;
+    put_response.assert_status_ok();
+    assert!(!put_response.text().contains("tl-real-secret"));
+    assert_eq!(
+        stored_plugin_config(&pool, created.id, "tracing").await,
+        tracing_config
+    );
+
+    // Leaving the api_key out also keeps the stored one.
+    let put_response = server
+        .put(&format!("/api/v1/management/pipelines/{}", created.id))
+        .json(&json!({"plugins": [{
+            "plugin_type": "tracing",
+            "config_data": {"endpoint": "http://new-trace.example.com"}
+        }]}))
+        .await;
+    put_response.assert_status_ok();
+    let stored = stored_plugin_config(&pool, created.id, "tracing").await;
+    assert_eq!(stored["endpoint"], "http://new-trace.example.com");
+    assert_eq!(
+        stored["api_key"],
+        json!({"type": "literal", "value": "tl-real-secret"})
+    );
+}
+
+#[tokio::test]
+async fn test_create_pipeline_with_redacted_placeholder_is_rejected() {
+    let (server, _pool, _container) = setup_test_environment().await;
+
+    let response = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Placeholder Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat",
+            "plugins": [{
+                "plugin_type": "tracing",
+                "config_data": {
+                    "endpoint": "http://trace.example.com",
+                    "api_key": {"type": "literal", "value": REDACTED}
+                }
+            }]
+        }))
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
 }
 
 /*

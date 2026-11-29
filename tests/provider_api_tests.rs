@@ -18,6 +18,7 @@ use hub_lib::management::{
     },
     errors::ApiError,
     management_api_bundle,
+    redaction::REDACTED,
 };
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -190,11 +191,8 @@ async fn test_create_provider_success() {
         provider_response.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(
-        provider_response.config,
-        request_payload.config.without_literal_secrets()
-    );
-    assert!(provider_response.config.get("api_key").is_none());
+    assert_eq!(provider_response.config, request_payload.config.redacted());
+    assert!(!response.text().contains("test_openai_key"));
     assert_eq!(provider_response.enabled, request_payload.enabled.unwrap());
     assert!(provider_response.id != Uuid::nil());
 
@@ -238,10 +236,7 @@ async fn test_create_vertexai_provider_success() {
         provider_response.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(
-        provider_response.config,
-        request_payload.config.without_literal_secrets()
-    );
+    assert_eq!(provider_response.config, request_payload.config.redacted());
     assert_eq!(provider_response.enabled, request_payload.enabled.unwrap());
     assert!(provider_response.id != Uuid::nil());
 
@@ -283,10 +278,7 @@ async fn test_create_vertexai_provider_with_api_key() {
         provider_response.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(
-        provider_response.config,
-        request_payload.config.without_literal_secrets()
-    );
+    assert_eq!(provider_response.config, request_payload.config.redacted());
     assert_eq!(provider_response.enabled, request_payload.enabled.unwrap());
 }
 
@@ -387,10 +379,7 @@ async fn test_get_provider_success() {
         fetched_provider.provider_type,
         request_payload.provider_type
     );
-    assert_eq!(
-        fetched_provider.config,
-        request_payload.config.without_literal_secrets()
-    );
+    assert_eq!(fetched_provider.config, request_payload.config.redacted());
     assert_eq!(fetched_provider.enabled, request_payload.enabled.unwrap());
     assert_eq!(fetched_provider.created_at, created_provider.created_at);
     assert_eq!(fetched_provider.updated_at, created_provider.updated_at);
@@ -534,7 +523,7 @@ async fn test_update_provider_success() {
 
     let update_payload = UpdateProviderRequest {
         name: Some(updated_name.clone()),
-        config: Some(updated_config.clone()),
+        config: Some(serde_json::to_value(&updated_config).unwrap()),
         enabled: Some(updated_enabled),
     };
 
@@ -559,10 +548,7 @@ async fn test_update_provider_success() {
         updated_provider_response.provider_type,
         created_provider.provider_type
     );
-    assert_eq!(
-        updated_provider_response.config,
-        updated_config.without_literal_secrets()
-    );
+    assert_eq!(updated_provider_response.config, updated_config.redacted());
     assert_eq!(updated_provider_response.enabled, updated_enabled);
 
     assert_eq!(
@@ -838,15 +824,7 @@ async fn test_vertexai_provider_config_transformation() {
     let provider_response: ProviderResponse = response.json::<ProviderResponse>();
 
     // Verify the configuration was stored and retrieved correctly
-    assert_eq!(
-        provider_response.config,
-        serde_json::json!({
-            "project_id": "test-project-transform",
-            "location": "us-central1",
-            "credentials_path": "/path/to/credentials.json",
-            "api_key": null,
-        })
-    );
+    assert_eq!(provider_response.config, request_payload.config);
 }
 
 #[tokio::test]
@@ -876,7 +854,12 @@ async fn test_create_anthropic_provider_success() {
     assert_eq!(provider_response.enabled, true);
 
     // The API key must not be returned to callers
-    assert_eq!(provider_response.config, serde_json::json!({}));
+    assert_eq!(
+        provider_response.config,
+        ProviderConfig::Anthropic(AnthropicProviderConfig {
+            api_key: SecretObject::literal(REDACTED.to_string()),
+        })
+    );
 }
 
 #[tokio::test]
@@ -901,10 +884,7 @@ async fn test_create_openai_provider_with_base_url() {
     assert_eq!(response.status_code(), axum::http::StatusCode::CREATED);
 
     let provider_response: ProviderResponse = response.json::<ProviderResponse>();
-    assert_eq!(
-        provider_response.config,
-        request_payload.config.without_literal_secrets()
-    );
+    assert_eq!(provider_response.config, request_payload.config.redacted());
 
     // Verify the value persisted via GET
     let get_response = client
@@ -916,8 +896,314 @@ async fn test_create_openai_provider_with_base_url() {
     assert_eq!(get_response.status_code(), axum::http::StatusCode::OK);
 
     let fetched: ProviderResponse = get_response.json::<ProviderResponse>();
+    assert_eq!(fetched.config, request_payload.config.redacted());
+}
+
+// --- Secret redaction ---
+
+async fn stored_provider_config(pool: &PgPool, id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT config_details FROM hub_llmgateway_providers WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("Failed to fetch provider config from DB")
+}
+
+async fn create_provider(
+    client: &TestServer,
+    name: &str,
+    provider_type: ProviderType,
+    config: ProviderConfig,
+) -> ProviderResponse {
+    let response = client
+        .post("/api/v1/management/providers")
+        .json(&CreateProviderRequest {
+            name: name.to_string(),
+            provider_type,
+            config,
+            enabled: Some(true),
+        })
+        .await;
+    assert_eq!(response.status_code(), StatusCode::CREATED);
+    response.json::<ProviderResponse>()
+}
+
+fn redacted_literal() -> SecretObject {
+    SecretObject::literal(REDACTED.to_string())
+}
+
+#[tokio::test]
+async fn test_provider_reads_redact_literal_but_store_real_secret() {
+    let (client, pool, _container) = setup_test_environment().await;
+    let config = ProviderConfig::OpenAI(OpenAIProviderConfig {
+        api_key: SecretObject::literal("sk-real-secret".to_string()),
+        organization_id: None,
+        base_url: None,
+    });
+    let created = create_provider(
+        &client,
+        "redaction-openai",
+        ProviderType::OpenAI,
+        config.clone(),
+    )
+    .await;
+
+    let get_response = client
+        .get(&format!("/api/v1/management/providers/{}", created.id))
+        .await;
+    let list_response = client.get("/api/v1/management/providers").await;
+    for body in [get_response.text(), list_response.text()] {
+        assert!(!body.contains("sk-real-secret"), "secret leaked: {body}");
+    }
+    let fetched: ProviderResponse = get_response.json();
+    match fetched.config {
+        ProviderConfig::OpenAI(c) => assert_eq!(c.api_key, redacted_literal()),
+        other => panic!("Expected OpenAI config, got {other:?}"),
+    }
+
     assert_eq!(
-        fetched.config,
-        request_payload.config.without_literal_secrets()
+        stored_provider_config(&pool, created.id).await,
+        serde_json::to_value(&config).unwrap()
     );
+}
+
+#[tokio::test]
+async fn test_provider_get_then_put_round_trip_keeps_stored_secrets() {
+    let (client, pool, _container) = setup_test_environment().await;
+    let cases = vec![
+        (
+            ProviderType::OpenAI,
+            ProviderConfig::OpenAI(OpenAIProviderConfig {
+                api_key: SecretObject::literal("sk-openai".to_string()),
+                organization_id: Some("org".to_string()),
+                base_url: None,
+            }),
+        ),
+        (
+            ProviderType::Anthropic,
+            ProviderConfig::Anthropic(AnthropicProviderConfig {
+                api_key: SecretObject::literal("sk-anthropic".to_string()),
+            }),
+        ),
+        (
+            ProviderType::Bedrock,
+            ProviderConfig::Bedrock(BedrockProviderConfig {
+                aws_access_key_id: Some(SecretObject::literal("AKIA-real".to_string())),
+                aws_secret_access_key: Some(SecretObject::literal("aws-secret".to_string())),
+                aws_session_token: Some(SecretObject::environment("AWS_TOKEN".to_string())),
+                region: "us-east-1".to_string(),
+                use_iam_role: Some(false),
+                inference_profile_id: None,
+            }),
+        ),
+    ];
+
+    for (provider_type, config) in cases {
+        let created = create_provider(
+            &client,
+            &format!("round-trip-{provider_type}"),
+            provider_type,
+            config.clone(),
+        )
+        .await;
+
+        let fetched: ProviderResponse = client
+            .get(&format!("/api/v1/management/providers/{}", created.id))
+            .await
+            .json();
+        let put_response = client
+            .put(&format!("/api/v1/management/providers/{}", created.id))
+            .json(&json!({"config": fetched.config, "enabled": false}))
+            .await;
+        assert_eq!(
+            put_response.status_code(),
+            StatusCode::OK,
+            "{provider_type}: {}",
+            put_response.text()
+        );
+
+        assert_eq!(
+            stored_provider_config(&pool, created.id).await,
+            serde_json::to_value(&config).unwrap(),
+            "{provider_type}: stored secrets changed on round trip"
+        );
+    }
+
+    // Every provider still deserializes, so listing works.
+    let list_response = client.get("/api/v1/management/providers").await;
+    assert_eq!(list_response.status_code(), StatusCode::OK);
+    assert_eq!(list_response.json::<Vec<ProviderResponse>>().len(), 3);
+}
+
+#[tokio::test]
+async fn test_update_provider_omitted_secrets_kept_and_null_clears() {
+    let (client, pool, _container) = setup_test_environment().await;
+    let created = create_provider(
+        &client,
+        "bedrock-partial-update",
+        ProviderType::Bedrock,
+        ProviderConfig::Bedrock(BedrockProviderConfig {
+            aws_access_key_id: Some(SecretObject::literal("AKIA-real".to_string())),
+            aws_secret_access_key: Some(SecretObject::literal("aws-secret".to_string())),
+            aws_session_token: Some(SecretObject::literal("aws-token".to_string())),
+            region: "us-east-1".to_string(),
+            use_iam_role: None,
+            inference_profile_id: None,
+        }),
+    )
+    .await;
+
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{}", created.id))
+        .json(&json!({"config": {"region": "eu-west-1", "aws_session_token": null}}))
+        .await;
+    assert_eq!(
+        put_response.status_code(),
+        StatusCode::OK,
+        "{}",
+        put_response.text()
+    );
+
+    let stored = stored_provider_config(&pool, created.id).await;
+    assert_eq!(stored["region"], "eu-west-1");
+    assert_eq!(
+        stored["aws_access_key_id"],
+        json!({"type": "literal", "value": "AKIA-real"})
+    );
+    assert_eq!(
+        stored["aws_secret_access_key"],
+        json!({"type": "literal", "value": "aws-secret"})
+    );
+    assert_eq!(stored["aws_session_token"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn test_update_provider_with_new_secret_replaces_stored() {
+    let (client, pool, _container) = setup_test_environment().await;
+    let created = create_provider(
+        &client,
+        "anthropic-rotate",
+        ProviderType::Anthropic,
+        ProviderConfig::Anthropic(AnthropicProviderConfig {
+            api_key: SecretObject::literal("old-key".to_string()),
+        }),
+    )
+    .await;
+
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{}", created.id))
+        .json(&json!({"config": {"api_key": {"type": "literal", "value": "new-key"}}}))
+        .await;
+    assert_eq!(put_response.status_code(), StatusCode::OK);
+    assert!(!put_response.text().contains("new-key"));
+    assert_eq!(
+        stored_provider_config(&pool, created.id).await,
+        json!({"api_key": {"type": "literal", "value": "new-key"}})
+    );
+}
+
+#[tokio::test]
+async fn test_update_anthropic_with_empty_config_keeps_type_and_key() {
+    let (client, pool, _container) = setup_test_environment().await;
+    let config = ProviderConfig::Anthropic(AnthropicProviderConfig {
+        api_key: SecretObject::literal("sk-anthropic".to_string()),
+    });
+    let created = create_provider(
+        &client,
+        "anthropic-empty",
+        ProviderType::Anthropic,
+        config.clone(),
+    )
+    .await;
+
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{}", created.id))
+        .json(&json!({"config": {}}))
+        .await;
+    assert_eq!(
+        put_response.status_code(),
+        StatusCode::OK,
+        "{}",
+        put_response.text()
+    );
+    assert_eq!(
+        stored_provider_config(&pool, created.id).await,
+        serde_json::to_value(&config).unwrap()
+    );
+
+    let fetched: ProviderResponse = client
+        .get(&format!("/api/v1/management/providers/{}", created.id))
+        .await
+        .json();
+    assert_eq!(fetched.provider_type, ProviderType::Anthropic);
+    assert_eq!(
+        client
+            .get("/api/v1/management/providers")
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn test_update_provider_rejects_fields_of_another_provider_type() {
+    let (client, pool, _container) = setup_test_environment().await;
+    let config = ProviderConfig::Anthropic(AnthropicProviderConfig {
+        api_key: SecretObject::literal("sk-anthropic".to_string()),
+    });
+    let created = create_provider(
+        &client,
+        "anthropic-mismatch",
+        ProviderType::Anthropic,
+        config.clone(),
+    )
+    .await;
+
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{}", created.id))
+        .json(&json!({"config": {"project_id": "my-gcp-project", "location": "us-central1"}}))
+        .await;
+    assert_eq!(put_response.status_code(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        stored_provider_config(&pool, created.id).await,
+        serde_json::to_value(&config).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_redacted_placeholder_without_stored_secret_is_rejected() {
+    let (client, _pool, _container) = setup_test_environment().await;
+
+    // On create there is nothing stored to restore.
+    let create_response = client
+        .post("/api/v1/management/providers")
+        .json(&json!({
+            "name": "placeholder-create",
+            "provider_type": "openai",
+            "config": {"api_key": {"type": "literal", "value": REDACTED}}
+        }))
+        .await;
+    assert_eq!(create_response.status_code(), StatusCode::BAD_REQUEST);
+
+    // On update, a placeholder for a secret that was never set.
+    let created = create_provider(
+        &client,
+        "vertex-no-key",
+        ProviderType::VertexAI,
+        ProviderConfig::VertexAI(VertexAIProviderConfig {
+            project_id: Some("p".to_string()),
+            location: Some("us-central1".to_string()),
+            credentials_path: None,
+            api_key: None,
+        }),
+    )
+    .await;
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{}", created.id))
+        .json(&json!({"config": {
+            "project_id": "p",
+            "api_key": {"type": "literal", "value": REDACTED}
+        }}))
+        .await;
+    assert_eq!(put_response.status_code(), StatusCode::BAD_REQUEST);
 }

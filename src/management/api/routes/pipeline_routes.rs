@@ -33,7 +33,7 @@ async fn create_pipeline_handler(
     Json(payload): Json<CreatePipelineRequestDto>,
 ) -> Result<(StatusCode, Json<PipelineResponseDto>), ApiError> {
     let result = app_state.pipeline_service.create_pipeline(payload).await?;
-    Ok((StatusCode::CREATED, Json(result.without_literal_secrets())))
+    Ok((StatusCode::CREATED, Json(result.into())))
 }
 
 #[utoipa::path(
@@ -50,12 +50,7 @@ async fn list_pipelines_handler(
     State(app_state): State<AppState>,
 ) -> Result<Json<Vec<PipelineResponseDto>>, ApiError> {
     let result = app_state.pipeline_service.list_pipelines().await?;
-    Ok(Json(
-        result
-            .into_iter()
-            .map(PipelineResponseDto::without_literal_secrets)
-            .collect(),
-    ))
+    Ok(Json(result.into_iter().map(Into::into).collect()))
 }
 
 #[utoipa::path(
@@ -77,7 +72,7 @@ async fn get_pipeline_handler(
     Path(id): Path<Uuid>,
 ) -> Result<Json<PipelineResponseDto>, ApiError> {
     let result = app_state.pipeline_service.get_pipeline(id).await?;
-    Ok(Json(result.without_literal_secrets()))
+    Ok(Json(result.into()))
 }
 
 #[utoipa::path(
@@ -102,7 +97,7 @@ async fn get_pipeline_by_name_handler(
         .pipeline_service
         .get_pipeline_by_name(&name)
         .await?;
-    Ok(Json(result.without_literal_secrets()))
+    Ok(Json(result.into()))
 }
 
 #[utoipa::path(
@@ -131,7 +126,7 @@ async fn update_pipeline_handler(
         .pipeline_service
         .update_pipeline(id, payload)
         .await?;
-    Ok(Json(result.without_literal_secrets()))
+    Ok(Json(result.into()))
 }
 
 #[utoipa::path(

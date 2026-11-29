@@ -5,11 +5,10 @@ use std::sync::Arc;
 use crate::management::{
     db::{models::Provider as DbProvider, repositories::provider_repository::ProviderRepository},
     dto::{
-        AnthropicProviderConfig, AzureProviderConfig, BedrockProviderConfig, CreateProviderRequest,
-        OpenAIProviderConfig, ProviderConfig, ProviderDto, ProviderType, UpdateProviderRequest,
-        VertexAIProviderConfig,
+        CreateProviderRequest, ProviderConfig, ProviderDto, ProviderType, UpdateProviderRequest,
     },
     errors::ApiError,
+    redaction::restore_redacted_secrets,
 };
 
 #[derive(Clone)]
@@ -37,7 +36,10 @@ impl ProviderService {
 
         let provider_type_string_for_db = request.provider_type.to_string();
 
-        let config_json_value = serde_json::to_value(&request.config)?;
+        let mut config_json_value = serde_json::to_value(&request.config)?;
+        // A new provider has no stored secret, so a redacted placeholder can't be resolved.
+        restore_redacted_secrets(&mut config_json_value, None)
+            .map_err(ApiError::ValidationError)?;
 
         let db_provider = self
             .repo
@@ -82,10 +84,8 @@ impl ProviderService {
             }
         }
 
-        let config_json_value_opt = match request.config.as_ref() {
-            Some(provider_config_enum_instance) => {
-                Some(serde_json::to_value(provider_config_enum_instance)?)
-            }
+        let config_json_value_opt = match request.config.clone() {
+            Some(incoming) => Some(Self::prepare_updated_config(&existing_provider, incoming)?),
             None => None,
         };
 
@@ -117,31 +117,50 @@ impl ProviderService {
         provider_type: &ProviderType,
         config_details: &serde_json::Value,
     ) -> Result<ProviderConfig, ApiError> {
-        let config_enum = match provider_type {
-            ProviderType::OpenAI => {
-                let config: OpenAIProviderConfig = serde_json::from_value(config_details.clone())?;
-                ProviderConfig::OpenAI(config)
+        Ok(ProviderConfig::from_json(
+            provider_type,
+            config_details.clone(),
+        )?)
+    }
+
+    /// Builds the config to store on update: keeps stored secrets the request leaves out or
+    /// sends back redacted, then validates the result against the existing provider's type.
+    fn prepare_updated_config(
+        existing: &DbProvider,
+        mut incoming: serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
+        let provider_type: ProviderType = existing.provider_type.parse().map_err(|e| {
+            ApiError::InternalServerError(format!(
+                "Failed to parse provider_type '{}' from DB: {e}",
+                existing.provider_type
+            ))
+        })?;
+
+        restore_redacted_secrets(&mut incoming, Some(&existing.config_details))
+            .map_err(ApiError::ValidationError)?;
+
+        let config = ProviderConfig::from_json(&provider_type, incoming.clone()).map_err(|e| {
+            ApiError::ValidationError(format!("Invalid {provider_type} config: {e}"))
+        })?;
+        let stored = serde_json::to_value(&config)?;
+
+        // Reject fields that don't belong to this provider type (e.g. a VertexAI-shaped config
+        // sent to an Anthropic provider) instead of silently dropping them.
+        if let (Some(incoming_map), Some(stored_map)) = (incoming.as_object(), stored.as_object()) {
+            let unknown: Vec<&str> = incoming_map
+                .keys()
+                .filter(|k| !stored_map.contains_key(*k))
+                .map(String::as_str)
+                .collect();
+            if !unknown.is_empty() {
+                return Err(ApiError::ValidationError(format!(
+                    "Unknown field(s) for {provider_type} config: {}",
+                    unknown.join(", ")
+                )));
             }
-            ProviderType::Azure => {
-                let config: AzureProviderConfig = serde_json::from_value(config_details.clone())?;
-                ProviderConfig::Azure(config)
-            }
-            ProviderType::Anthropic => {
-                let config: AnthropicProviderConfig =
-                    serde_json::from_value(config_details.clone())?;
-                ProviderConfig::Anthropic(config)
-            }
-            ProviderType::Bedrock => {
-                let config: BedrockProviderConfig = serde_json::from_value(config_details.clone())?;
-                ProviderConfig::Bedrock(config)
-            }
-            ProviderType::VertexAI => {
-                let config: VertexAIProviderConfig =
-                    serde_json::from_value(config_details.clone())?;
-                ProviderConfig::VertexAI(config)
-            }
-        };
-        Ok(config_enum)
+        }
+
+        Ok(stored)
     }
 
     fn map_db_provider_to_dto(db_provider: DbProvider) -> Result<ProviderDto, ApiError> {
