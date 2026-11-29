@@ -1,37 +1,41 @@
 //! Keeps literal secret values out of management API responses, and restores the stored
 //! secret when a client sends a redacted config back on update.
 //!
-//! A literal secret is any JSON object with `"type": "literal"` (see
+//! A literal secret is a JSON object with `"type": "literal"` and a `value` (see
 //! [`SecretObject::Literal`](super::dto::SecretObject)). On read its `value` is replaced with
 //! [`REDACTED`]. Secret references (`kubernetes`, `environment`) carry no secret material
 //! and are returned as-is.
+//!
+//! On write, each config type declares where its secrets live ([`SecretSpec`]). A
+//! [`REDACTED`] placeholder is only accepted in one of those fields, and only means "keep
+//! the stored literal". Everything else in the request replaces what is stored, so a field
+//! that is left out is removed.
 
 use serde_json::Value;
+
+use super::dto::{PluginType, ProviderType};
 
 /// Placeholder returned in place of a literal secret's value.
 pub const REDACTED: &str = "<Redacted>";
 
-/// `type` tags of [`SecretObject`](super::dto::SecretObject) variants.
-const SECRET_TYPES: [&str; 3] = ["literal", "kubernetes", "environment"];
-
-fn type_tag(value: &Value) -> Option<&str> {
-    value.as_object()?.get("type")?.as_str()
-}
-
-fn is_secret_object(value: &Value) -> bool {
-    type_tag(value).is_some_and(|t| SECRET_TYPES.contains(&t))
+fn is_literal(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("literal")
 }
 
 fn is_redacted_placeholder(value: &Value) -> bool {
-    type_tag(value) == Some("literal")
-        && value.get("value").and_then(Value::as_str) == Some(REDACTED)
+    is_literal(value) && value.get("value").and_then(Value::as_str) == Some(REDACTED)
 }
 
 /// Replaces the `value` of every literal secret in `value`, at any depth, with [`REDACTED`].
+///
+/// Reads redact by shape rather than by [`SecretSpec`] so that rows stored before configs
+/// were validated strictly cannot leak a literal sitting in an undeclared field.
 pub fn redact_literal_secrets(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            if map.get("type").and_then(Value::as_str) == Some("literal") {
+            if map.get("type").and_then(Value::as_str) == Some("literal")
+                && map.contains_key("value")
+            {
                 map.insert("value".to_string(), Value::String(REDACTED.to_string()));
                 return;
             }
@@ -42,65 +46,175 @@ pub fn redact_literal_secrets(value: &mut Value) {
     }
 }
 
-/// Prepares an incoming config for storage, given the currently stored config (if any).
-///
-/// - A [`REDACTED`] placeholder is replaced with the stored secret at the same path.
-/// - A secret field present in `stored` but left out of `incoming` is kept.
-/// - An explicit `null` is respected (e.g. to clear an optional credential).
-///
-/// Fails if a placeholder has no stored secret to restore, so the placeholder itself is
-/// never persisted as a credential.
-pub fn restore_redacted_secrets(
-    incoming: &mut Value,
-    stored: Option<&Value>,
-) -> Result<(), String> {
-    restore_at(incoming, stored, "config")
+/// Where a config type keeps its secrets, and which of its fields decide where those
+/// secrets are sent. All of them are top-level fields of the config object.
+#[derive(Debug)]
+pub struct SecretSpec {
+    /// Fields holding a [`SecretObject`](super::dto::SecretObject).
+    pub secret_fields: &'static [&'static str],
+    /// Fields that choose the host the secrets are sent to. A stored secret is only kept
+    /// while these are unchanged; otherwise a caller who cannot read the secret could have
+    /// it sent to a host of their choosing.
+    pub destination_fields: &'static [&'static str],
 }
 
-fn restore_at(incoming: &mut Value, stored: Option<&Value>, path: &str) -> Result<(), String> {
-    if is_redacted_placeholder(incoming) {
-        return match stored {
-            Some(s) if is_secret_object(s) => {
-                *incoming = s.clone();
-                Ok(())
-            }
-            _ => Err(format!(
-                "`{path}` holds the redacted placeholder but there is no stored secret to keep; send the actual value"
-            )),
-        };
+const NO_SECRETS: SecretSpec = SecretSpec {
+    secret_fields: &[],
+    destination_fields: &[],
+};
+
+impl SecretSpec {
+    pub fn for_provider(provider_type: &ProviderType) -> &'static SecretSpec {
+        match provider_type {
+            ProviderType::OpenAI => &SecretSpec {
+                secret_fields: &["api_key"],
+                destination_fields: &["base_url"],
+            },
+            ProviderType::Azure => &SecretSpec {
+                secret_fields: &["api_key"],
+                destination_fields: &["base_url", "resource_name"],
+            },
+            ProviderType::Anthropic => &SecretSpec {
+                secret_fields: &["api_key"],
+                destination_fields: &[],
+            },
+            // Bedrock and VertexAI only talk to AWS / Google hosts: the region goes through
+            // the AWS SDK and the VertexAI location is validated before use.
+            ProviderType::Bedrock => &SecretSpec {
+                secret_fields: &[
+                    "aws_access_key_id",
+                    "aws_secret_access_key",
+                    "aws_session_token",
+                ],
+                destination_fields: &[],
+            },
+            ProviderType::VertexAI => &SecretSpec {
+                secret_fields: &["api_key"],
+                destination_fields: &[],
+            },
+        }
     }
 
-    match incoming {
-        Value::Object(map) => {
-            let stored_map = stored.and_then(Value::as_object);
-            if let Some(stored_map) = stored_map {
-                for (key, stored_value) in stored_map {
-                    if !map.contains_key(key) && is_secret_object(stored_value) {
-                        map.insert(key.clone(), stored_value.clone());
+    pub fn for_plugin(plugin_type: &PluginType) -> &'static SecretSpec {
+        match plugin_type {
+            PluginType::Tracing => &SecretSpec {
+                secret_fields: &["api_key"],
+                destination_fields: &["endpoint"],
+            },
+            PluginType::ModelRouter | PluginType::Logging => &NO_SECRETS,
+        }
+    }
+
+    /// Resolves [`REDACTED`] placeholders in `incoming` against the `stored` config (if any).
+    ///
+    /// A placeholder in a declared secret field is replaced with the stored literal. It is
+    /// rejected when there is no stored literal to keep, when a destination field changes in
+    /// the same request, or when it appears anywhere else in the config, so the placeholder
+    /// itself is never persisted as a credential.
+    pub fn restore(&self, incoming: &mut Value, stored: Option<&Value>) -> Result<(), String> {
+        if let Some(map) = incoming.as_object_mut() {
+            for field in self.secret_fields {
+                if !map.get(*field).is_some_and(is_redacted_placeholder) {
+                    continue;
+                }
+                let stored_secret = stored
+                    .and_then(|s| s.get(*field))
+                    .filter(|s| is_literal(s))
+                    .ok_or_else(|| {
+                        format!(
+                            "`config.{field}` holds the redacted placeholder but there is no stored secret to keep; send the actual value"
+                        )
+                    })?;
+                for destination in self.destination_fields {
+                    let new = map.get(*destination).unwrap_or(&Value::Null);
+                    let old = stored
+                        .and_then(|s| s.get(*destination))
+                        .unwrap_or(&Value::Null);
+                    if new != old {
+                        return Err(format!(
+                            "`config.{destination}` changes where `config.{field}` is sent, so the stored secret can't be kept; send the actual value"
+                        ));
                     }
                 }
-            }
-            for (key, value) in map.iter_mut() {
-                let child_stored = stored_map.and_then(|m| m.get(key));
-                restore_at(value, child_stored, &format!("{path}.{key}"))?;
+                map.insert(field.to_string(), stored_secret.clone());
             }
         }
-        Value::Array(items) => {
-            let stored_items = stored.and_then(Value::as_array);
-            for (i, value) in items.iter_mut().enumerate() {
-                let child_stored = stored_items.and_then(|s| s.get(i));
-                restore_at(value, child_stored, &format!("{path}[{i}]"))?;
+
+        match find_placeholder(incoming, "config") {
+            Some(path) => Err(format!(
+                "`{path}` holds the redacted placeholder, which is only accepted in a secret field of this config; send the actual value"
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+fn find_placeholder(value: &Value, path: &str) -> Option<String> {
+    if is_redacted_placeholder(value) {
+        return Some(path.to_string());
+    }
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .find_map(|(key, child)| find_placeholder(child, &format!("{path}.{key}"))),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, child)| find_placeholder(child, &format!("{path}[{i}]"))),
+        _ => None,
+    }
+}
+
+/// Returns the paths of fields in `incoming` that its typed form does not have, where
+/// `canonical` is that typed form serialized back to JSON. Explicit `null`s are ignored:
+/// optional fields may be skipped when serializing.
+///
+/// Used on writes instead of `#[serde(deny_unknown_fields)]`, which would also apply when
+/// reading rows that were stored before this check existed.
+pub fn unknown_fields(incoming: &Value, canonical: &Value) -> Vec<String> {
+    let mut unknown = Vec::new();
+    collect_unknown_fields(incoming, canonical, "config", &mut unknown);
+    unknown
+}
+
+fn collect_unknown_fields(incoming: &Value, canonical: &Value, path: &str, out: &mut Vec<String>) {
+    match (incoming, canonical) {
+        (Value::Object(incoming), Value::Object(canonical)) => {
+            for (key, value) in incoming {
+                if value.is_null() {
+                    continue;
+                }
+                let child_path = format!("{path}.{key}");
+                match canonical.get(key) {
+                    Some(canonical_value) => {
+                        collect_unknown_fields(value, canonical_value, &child_path, out)
+                    }
+                    None => out.push(child_path),
+                }
+            }
+        }
+        (Value::Array(incoming), Value::Array(canonical)) => {
+            for (i, (value, canonical_value)) in incoming.iter().zip(canonical).enumerate() {
+                collect_unknown_fields(value, canonical_value, &format!("{path}[{i}]"), out);
             }
         }
         _ => {}
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const OPENAI: &SecretSpec = &SecretSpec {
+        secret_fields: &["api_key"],
+        destination_fields: &["base_url"],
+    };
+
+    fn placeholder() -> Value {
+        json!({"type": "literal", "value": REDACTED})
+    }
 
     #[test]
     fn redacts_literals_at_any_depth_and_keeps_references() {
@@ -109,6 +223,7 @@ mod tests {
             "env_key": {"type": "environment", "variable_name": "KEY"},
             "headers": {"auth": {"type": "literal", "value": 12345}},
             "list": [{"type": "literal", "value": "in-array"}],
+            "not_a_secret": {"type": "literal"},
             "endpoint": "http://x",
         });
         redact_literal_secrets(&mut value);
@@ -119,64 +234,183 @@ mod tests {
                 "env_key": {"type": "environment", "variable_name": "KEY"},
                 "headers": {"auth": {"type": "literal", "value": REDACTED}},
                 "list": [{"type": "literal", "value": REDACTED}],
+                "not_a_secret": {"type": "literal"},
                 "endpoint": "http://x",
             })
         );
-        assert!(!value.to_string().contains("sk-secret"));
     }
 
     #[test]
-    fn restores_placeholders_and_omitted_secrets() {
+    fn placeholder_keeps_stored_literal() {
         let stored = json!({
             "api_key": {"type": "literal", "value": "sk-secret"},
-            "other_key": {"type": "kubernetes", "secret_name": "s", "key": "k"},
-            "headers": {"auth": {"type": "literal", "value": "nested-secret"}},
-            "region": "us-east-1",
+            "organization_id": "old-org",
+            "base_url": null,
         });
-        let mut incoming = json!({
-            "api_key": {"type": "literal", "value": REDACTED},
-            "headers": {"auth": {"type": "literal", "value": REDACTED}},
-            "region": "eu-west-1",
-        });
-        restore_redacted_secrets(&mut incoming, Some(&stored)).unwrap();
+        let mut incoming = json!({"api_key": placeholder(), "organization_id": "new-org"});
+        OPENAI.restore(&mut incoming, Some(&stored)).unwrap();
         assert_eq!(
             incoming,
             json!({
                 "api_key": {"type": "literal", "value": "sk-secret"},
-                "other_key": {"type": "kubernetes", "secret_name": "s", "key": "k"},
-                "headers": {"auth": {"type": "literal", "value": "nested-secret"}},
-                "region": "eu-west-1",
+                "organization_id": "new-org",
             })
         );
     }
 
     #[test]
-    fn new_values_and_explicit_null_win_over_stored() {
+    fn omitted_and_replaced_secrets_are_not_restored() {
         let stored = json!({
-            "api_key": {"type": "literal", "value": "old"},
-            "session_token": {"type": "literal", "value": "old-token"},
+            "aws_access_key_id": {"type": "literal", "value": "old-id"},
+            "aws_session_token": {"type": "literal", "value": "old-token"},
             "region": "us-east-1",
         });
         let mut incoming = json!({
-            "api_key": {"type": "literal", "value": "new"},
-            "session_token": null,
+            "aws_access_key_id": {"type": "literal", "value": "new-id"},
+            "region": "us-east-1",
         });
-        restore_redacted_secrets(&mut incoming, Some(&stored)).unwrap();
-        // Non-secret fields that are left out are not restored.
-        assert_eq!(
-            incoming,
-            json!({"api_key": {"type": "literal", "value": "new"}, "session_token": null})
-        );
+        let expected = incoming.clone();
+        SecretSpec::for_provider(&ProviderType::Bedrock)
+            .restore(&mut incoming, Some(&stored))
+            .unwrap();
+        assert_eq!(incoming, expected);
     }
 
     #[test]
-    fn placeholder_without_stored_secret_is_rejected() {
-        let mut incoming = json!({"api_key": {"type": "literal", "value": REDACTED}});
-        let err = restore_redacted_secrets(&mut incoming, None).unwrap_err();
+    fn placeholder_is_rejected_when_destination_changes() {
+        let stored = json!({
+            "api_key": {"type": "literal", "value": "sk-secret"},
+            "base_url": null,
+        });
+        let mut incoming =
+            json!({"api_key": placeholder(), "base_url": "https://attacker.example"});
+        let err = OPENAI.restore(&mut incoming, Some(&stored)).unwrap_err();
+        assert!(err.contains("config.base_url"), "{err}");
+
+        // The real secret may move to a new destination.
+        let mut incoming = json!({
+            "api_key": {"type": "literal", "value": "sk-secret"},
+            "base_url": "https://proxy.example",
+        });
+        OPENAI.restore(&mut incoming, Some(&stored)).unwrap();
+    }
+
+    #[test]
+    fn placeholder_without_stored_literal_is_rejected() {
+        let mut incoming = json!({"api_key": placeholder()});
+        let err = OPENAI.restore(&mut incoming, None).unwrap_err();
         assert!(err.contains("config.api_key"), "{err}");
 
-        let mut incoming = json!({"api_key": {"type": "literal", "value": REDACTED}});
-        let stored = json!({"api_key": "not-a-secret-object"});
-        assert!(restore_redacted_secrets(&mut incoming, Some(&stored)).is_err());
+        // A stored reference is never returned redacted, so there is no literal to keep.
+        let stored = json!({"api_key": {"type": "environment", "variable_name": "KEY"}});
+        assert!(OPENAI.restore(&mut incoming, Some(&stored)).is_err());
+    }
+
+    #[test]
+    fn placeholder_outside_secret_fields_is_rejected() {
+        let stored = json!({
+            "api_key": {"type": "literal", "value": "sk-secret"},
+            "exporters": [{"key": {"type": "literal", "value": "a"}}],
+        });
+        let mut incoming = json!({
+            "api_key": placeholder(),
+            "exporters": [{"key": placeholder()}],
+        });
+        let err = OPENAI.restore(&mut incoming, Some(&stored)).unwrap_err();
+        assert!(err.contains("config.exporters[0].key"), "{err}");
+    }
+
+    #[test]
+    fn provider_specs_declare_every_secret_field() {
+        use crate::management::dto::{
+            AnthropicProviderConfig, AzureProviderConfig, BedrockProviderConfig,
+            OpenAIProviderConfig, ProviderConfig, SecretObject, VertexAIProviderConfig,
+        };
+        let secret = || SecretObject::literal("s".to_string());
+        let configs = [
+            (
+                ProviderType::OpenAI,
+                ProviderConfig::OpenAI(OpenAIProviderConfig {
+                    api_key: secret(),
+                    organization_id: None,
+                    base_url: None,
+                }),
+            ),
+            (
+                ProviderType::Azure,
+                ProviderConfig::Azure(AzureProviderConfig {
+                    api_key: secret(),
+                    resource_name: "r".to_string(),
+                    api_version: "v".to_string(),
+                    base_url: None,
+                }),
+            ),
+            (
+                ProviderType::Anthropic,
+                ProviderConfig::Anthropic(AnthropicProviderConfig { api_key: secret() }),
+            ),
+            (
+                ProviderType::Bedrock,
+                ProviderConfig::Bedrock(BedrockProviderConfig {
+                    aws_access_key_id: Some(secret()),
+                    aws_secret_access_key: Some(secret()),
+                    aws_session_token: Some(secret()),
+                    region: "us-east-1".to_string(),
+                    use_iam_role: None,
+                    inference_profile_id: None,
+                }),
+            ),
+            (
+                ProviderType::VertexAI,
+                ProviderConfig::VertexAI(VertexAIProviderConfig {
+                    project_id: None,
+                    location: None,
+                    credentials_path: None,
+                    api_key: Some(secret()),
+                }),
+            ),
+        ];
+        for (provider_type, config) in configs {
+            let json = serde_json::to_value(&config).unwrap();
+            let mut secret_fields: Vec<&str> = json
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| is_literal(v))
+                .map(|(k, _)| k.as_str())
+                .collect();
+            secret_fields.sort_unstable();
+            let mut declared = SecretSpec::for_provider(&provider_type)
+                .secret_fields
+                .to_vec();
+            declared.sort_unstable();
+            assert_eq!(secret_fields, declared, "{provider_type}");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_found_at_any_depth() {
+        let incoming = json!({
+            "api_key": {"type": "environment", "variable_name": "K", "value": "sk-x"},
+            "baseurl": "https://proxy",
+            "organization_id": null,
+            "encrypted": null,
+            "models": [{"key": "a", "weight": 1}],
+        });
+        let canonical = json!({
+            "api_key": {"type": "environment", "variable_name": "K"},
+            "organization_id": null,
+            "models": [{"key": "a"}],
+        });
+        let mut unknown = unknown_fields(&incoming, &canonical);
+        unknown.sort_unstable();
+        assert_eq!(
+            unknown,
+            vec![
+                "config.api_key.value",
+                "config.baseurl",
+                "config.models[0].weight"
+            ]
+        );
     }
 }

@@ -141,43 +141,13 @@ impl<'de> serde::Deserialize<'de> for CreateProviderRequest {
 
         let helper = CreateProviderRequestHelper::deserialize(deserializer)?;
 
-        let config = match helper.provider_type {
-            ProviderType::OpenAI => {
-                let config: OpenAIProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize OpenAI config: {e}"))
-                    })?;
-                ProviderConfig::OpenAI(config)
-            }
-            ProviderType::Azure => {
-                let config: AzureProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Azure config: {e}"))
-                    })?;
-                ProviderConfig::Azure(config)
-            }
-            ProviderType::Anthropic => {
-                let config: AnthropicProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Anthropic config: {e}"))
-                    })?;
-                ProviderConfig::Anthropic(config)
-            }
-            ProviderType::Bedrock => {
-                let config: BedrockProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Bedrock config: {e}"))
-                    })?;
-                ProviderConfig::Bedrock(config)
-            }
-            ProviderType::VertexAI => {
-                let config: VertexAIProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize VertexAI config: {e}"))
-                    })?;
-                ProviderConfig::VertexAI(config)
-            }
-        };
+        let config = ProviderConfig::from_json_strict(&helper.provider_type, helper.config)
+            .map_err(|e| {
+                D::Error::custom(format!(
+                    "Failed to deserialize {} config: {e}",
+                    helper.provider_type
+                ))
+            })?;
 
         Ok(CreateProviderRequest {
             name: helper.name,
@@ -194,9 +164,10 @@ pub struct UpdateProviderRequest {
     /// A new unique, user-friendly name for this provider configuration.
     pub name: Option<String>,
     /// The new configuration, replacing the stored one. It is validated against the existing
-    /// provider's type. Secret fields that are left out, or that hold the `"<Redacted>"`
-    /// placeholder returned by reads, keep their stored value; send `null` to clear an
-    /// optional secret.
+    /// provider's type. A secret field holding the `"<Redacted>"` placeholder returned by
+    /// reads keeps its stored value, unless the request also changes where that secret is
+    /// sent (e.g. `base_url`), in which case the actual value must be sent. Fields that are
+    /// left out are removed.
     #[schema(value_type = Option<ProviderConfig>)]
     pub config: Option<serde_json::Value>,
     /// Whether this provider configuration should be enabled.
@@ -231,6 +202,21 @@ impl ProviderConfig {
             ProviderType::Bedrock => Self::Bedrock(serde_json::from_value(value)?),
             ProviderType::VertexAI => Self::VertexAI(serde_json::from_value(value)?),
         })
+    }
+
+    /// Like [`from_json`](Self::from_json), but rejects fields the provider type does not
+    /// have instead of dropping them. Use for configs sent by API callers.
+    pub fn from_json_strict(
+        provider_type: &ProviderType,
+        value: serde_json::Value,
+    ) -> Result<Self, String> {
+        let config = Self::from_json(provider_type, value.clone()).map_err(|e| e.to_string())?;
+        let canonical = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+        let unknown = super::redaction::unknown_fields(&value, &canonical);
+        if !unknown.is_empty() {
+            return Err(format!("unknown field(s): {}", unknown.join(", ")));
+        }
+        Ok(config)
     }
 
     /// Returns a copy with every literal secret value replaced by the redacted placeholder.

@@ -8,7 +8,7 @@ use crate::management::{
         CreateProviderRequest, ProviderConfig, ProviderDto, ProviderType, UpdateProviderRequest,
     },
     errors::ApiError,
-    redaction::restore_redacted_secrets,
+    redaction::SecretSpec,
 };
 
 #[derive(Clone)]
@@ -38,7 +38,8 @@ impl ProviderService {
 
         let mut config_json_value = serde_json::to_value(&request.config)?;
         // A new provider has no stored secret, so a redacted placeholder can't be resolved.
-        restore_redacted_secrets(&mut config_json_value, None)
+        SecretSpec::for_provider(&request.provider_type)
+            .restore(&mut config_json_value, None)
             .map_err(ApiError::ValidationError)?;
 
         let db_provider = self
@@ -84,18 +85,26 @@ impl ProviderService {
             }
         }
 
-        let config_json_value_opt = match request.config.clone() {
-            Some(incoming) => Some(Self::prepare_updated_config(&existing_provider, incoming)?),
-            None => None,
-        };
+        let config = request
+            .config
+            .map(|incoming| Self::prepare_updated_config(&existing_provider, incoming))
+            .transpose()?;
 
+        // The stored secrets kept above come from `existing_provider`, so only write if the
+        // row is still the one we read; otherwise a concurrent secret rotation would be undone.
         let updated_db_provider = self
             .repo
-            .update(id, &request, config_json_value_opt)
+            .update(
+                id,
+                request.name.as_deref(),
+                config,
+                request.enabled,
+                existing_provider.updated_at,
+            )
             .await?
             .ok_or_else(|| {
-                ApiError::NotFound(format!(
-                    "Provider with ID {id} not found after update attempt."
+                ApiError::Conflict(format!(
+                    "Provider with ID {id} was changed by another request; fetch it again and retry."
                 ))
             })?;
 
@@ -123,8 +132,8 @@ impl ProviderService {
         )?)
     }
 
-    /// Builds the config to store on update: keeps stored secrets the request leaves out or
-    /// sends back redacted, then validates the result against the existing provider's type.
+    /// Builds the config to store on update: resolves redacted placeholders against the
+    /// stored secrets, then validates the result against the existing provider's type.
     fn prepare_updated_config(
         existing: &DbProvider,
         mut incoming: serde_json::Value,
@@ -136,31 +145,16 @@ impl ProviderService {
             ))
         })?;
 
-        restore_redacted_secrets(&mut incoming, Some(&existing.config_details))
+        SecretSpec::for_provider(&provider_type)
+            .restore(&mut incoming, Some(&existing.config_details))
             .map_err(ApiError::ValidationError)?;
 
-        let config = ProviderConfig::from_json(&provider_type, incoming.clone()).map_err(|e| {
+        // Strict: fields that don't belong to this provider type (e.g. a VertexAI-shaped
+        // config sent to an Anthropic provider) are rejected instead of silently dropped.
+        let config = ProviderConfig::from_json_strict(&provider_type, incoming).map_err(|e| {
             ApiError::ValidationError(format!("Invalid {provider_type} config: {e}"))
         })?;
-        let stored = serde_json::to_value(&config)?;
-
-        // Reject fields that don't belong to this provider type (e.g. a VertexAI-shaped config
-        // sent to an Anthropic provider) instead of silently dropping them.
-        if let (Some(incoming_map), Some(stored_map)) = (incoming.as_object(), stored.as_object()) {
-            let unknown: Vec<&str> = incoming_map
-                .keys()
-                .filter(|k| !stored_map.contains_key(*k))
-                .map(String::as_str)
-                .collect();
-            if !unknown.is_empty() {
-                return Err(ApiError::ValidationError(format!(
-                    "Unknown field(s) for {provider_type} config: {}",
-                    unknown.join(", ")
-                )));
-            }
-        }
-
-        Ok(stored)
+        Ok(serde_json::to_value(&config)?)
     }
 
     fn map_db_provider_to_dto(db_provider: DbProvider) -> Result<ProviderDto, ApiError> {

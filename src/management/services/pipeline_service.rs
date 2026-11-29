@@ -1,3 +1,4 @@
+use serde::{Serialize, de::DeserializeOwned};
 use sqlx::types::Uuid;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use crate::management::{
         PipelinePluginConfigDto, PluginType, TracingConfigDto, UpdatePipelineRequestDto,
     },
     errors::ApiError,
-    redaction::restore_redacted_secrets,
+    redaction::{SecretSpec, unknown_fields},
 };
 
 #[derive(Debug)]
@@ -93,11 +94,7 @@ impl PipelineService {
             match plugin_dto.plugin_type {
                 PluginType::ModelRouter => {
                     let model_router_config: ModelRouterConfigDto =
-                        serde_json::from_value(plugin_dto.config_data.clone()).map_err(|e| {
-                            ApiError::ValidationError(format!(
-                                "Invalid model-router config_data: {e}"
-                            ))
-                        })?;
+                        Self::parse_plugin_config(plugin_dto)?;
                     for model_entry in model_router_config.models {
                         if self
                             .model_definition_repo
@@ -113,22 +110,39 @@ impl PipelineService {
                     }
                 }
                 PluginType::Logging => {
-                    let _logging_config: LoggingConfigDto =
-                        serde_json::from_value(plugin_dto.config_data.clone()).map_err(|e| {
-                            ApiError::ValidationError(format!("Invalid logging config_data: {e}"))
-                        })?;
-                    // Additional validation for logging config can be added here
+                    Self::parse_plugin_config::<LoggingConfigDto>(plugin_dto)?;
                 }
                 PluginType::Tracing => {
-                    let _tracing_config: TracingConfigDto =
-                        serde_json::from_value(plugin_dto.config_data.clone()).map_err(|e| {
-                            ApiError::ValidationError(format!("Invalid tracing config_data: {e}"))
-                        })?;
-                    // Additional validation for tracing config can be added here
+                    Self::parse_plugin_config::<TracingConfigDto>(plugin_dto)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Parses a plugin's `config_data` as its typed config.
+    ///
+    /// For plugins that hold secrets, fields the type does not have are rejected:
+    /// `config_data` is stored as sent, so an unknown field next to a credential could hold
+    /// another one that reads would not know to redact. Other plugins stay lenient, since
+    /// existing clients send fields the gateway ignores (e.g. model-router `weight`).
+    fn parse_plugin_config<T: DeserializeOwned + Serialize>(
+        plugin: &PipelinePluginConfigDto,
+    ) -> Result<T, ApiError> {
+        let plugin_type = &plugin.plugin_type;
+        let invalid = |e: String| {
+            ApiError::ValidationError(format!("Invalid {plugin_type} config_data: {e}"))
+        };
+
+        let config: T = serde_json::from_value(plugin.config_data.clone())
+            .map_err(|e| invalid(e.to_string()))?;
+        if !SecretSpec::for_plugin(plugin_type).secret_fields.is_empty() {
+            let unknown = unknown_fields(&plugin.config_data, &serde_json::to_value(&config)?);
+            if !unknown.is_empty() {
+                return Err(invalid(format!("unknown field(s): {}", unknown.join(", "))));
+            }
+        }
+        Ok(config)
     }
 
     pub async fn create_pipeline(
@@ -137,9 +151,11 @@ impl PipelineService {
     ) -> Result<PipelineDto, ApiError> {
         // A new pipeline has no stored secrets, so a redacted placeholder can't be resolved.
         for plugin in &mut request.plugins {
-            restore_redacted_secrets(&mut plugin.config_data, None).map_err(|e| {
-                ApiError::ValidationError(format!("{} plugin: {e}", plugin.plugin_type))
-            })?;
+            SecretSpec::for_plugin(&plugin.plugin_type)
+                .restore(&mut plugin.config_data, None)
+                .map_err(|e| {
+                    ApiError::ValidationError(format!("{} plugin: {e}", plugin.plugin_type))
+                })?;
         }
         // Use the more specific validation method for creation
         self.validate_pipeline_for_creation(&request.name, &request.plugins)
@@ -200,8 +216,8 @@ impl PipelineService {
 
         // Only validate plugins if they are provided in the request
         if let Some(plugins) = &mut request.plugins {
-            // Keep stored secrets the request leaves out or sends back redacted (reads return
-            // literal secrets as a placeholder). Plugins are unique per type within a pipeline.
+            // Reads return literal secrets as a placeholder; resolve the ones sent back
+            // against the stored config. Plugins are unique per type within a pipeline.
             for plugin in plugins.iter_mut() {
                 let plugin_type = plugin.plugin_type.to_string();
                 let stored = existing_pipeline
@@ -209,12 +225,16 @@ impl PipelineService {
                     .iter()
                     .find(|p| p.plugin_type == plugin_type)
                     .map(|p| &p.config_data);
-                restore_redacted_secrets(&mut plugin.config_data, stored)
+                SecretSpec::for_plugin(&plugin.plugin_type)
+                    .restore(&mut plugin.config_data, stored)
                     .map_err(|e| ApiError::ValidationError(format!("{plugin_type} plugin: {e}")))?;
             }
             self.validate_plugins_config(plugins).await?;
         }
-        let updated_db_pipeline = self.repo.update_pipeline(id, &request).await?;
+        let updated_db_pipeline = self
+            .repo
+            .update_pipeline(id, &request, existing_pipeline.updated_at)
+            .await?;
         self.map_db_pipeline_to_dto(updated_db_pipeline)
     }
 

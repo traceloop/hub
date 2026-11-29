@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Result, Row, query_as, types::Uuid};
 use std::collections::HashMap;
 
@@ -229,23 +230,37 @@ impl PipelineRepository {
         Ok(result)
     }
 
+    /// Updates the pipeline if it is still at `expected_updated_at`, the version the caller
+    /// read; otherwise fails with [`ApiError::Conflict`].
     pub async fn update_pipeline(
         &self,
         id: Uuid,
         data: &UpdatePipelineRequestDto,
+        expected_updated_at: DateTime<Utc>,
     ) -> Result<PipelineWithPlugins, ApiError> {
         let mut tx = self.pool.begin().await.map_err(ApiError::from)?;
 
-        // Fetch current pipeline to check existence and for returning non-updated fields
-        let current_pipeline = sqlx::query_as!(
-            Pipeline,
-            "SELECT * FROM hub_llmgateway_pipelines WHERE id = $1",
-            id
+        // Lock the row so concurrent updates run one at a time, then check it is still the
+        // version the caller validated against (its plugins hold the stored secrets).
+        let current_pipeline = sqlx::query_as::<_, Pipeline>(
+            r#"
+            SELECT id, name, pipeline_type, description, enabled, created_at, updated_at
+            FROM hub_llmgateway_pipelines
+            WHERE id = $1
+            FOR UPDATE
+            "#,
         )
+        .bind(id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ApiError::from)?
         .ok_or(ApiError::NotFound("Pipeline not found".to_string()))?;
+
+        if current_pipeline.updated_at != expected_updated_at {
+            return Err(ApiError::Conflict(format!(
+                "Pipeline with ID {id} was changed by another request; fetch it again and retry."
+            )));
+        }
 
         let updated_pipeline = query_as!(
             Pipeline,
