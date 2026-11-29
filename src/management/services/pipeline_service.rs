@@ -1,3 +1,4 @@
+use serde::{Serialize, de::DeserializeOwned};
 use sqlx::types::Uuid;
 use std::sync::Arc;
 
@@ -7,10 +8,11 @@ use crate::management::{
     db::repositories::model_definition_repository::ModelDefinitionRepository,
     db::repositories::pipeline_repository::PipelineRepository,
     dto::{
-        CreatePipelineRequestDto, LoggingConfigDto, ModelRouterConfigDto, PipelinePluginConfigDto,
-        PipelineResponseDto, PluginType, TracingConfigDto, UpdatePipelineRequestDto,
+        CreatePipelineRequestDto, LoggingConfigDto, ModelRouterConfigDto, PipelineDto,
+        PipelinePluginConfigDto, PluginType, TracingConfigDto, UpdatePipelineRequestDto,
     },
     errors::ApiError,
+    redaction::{SecretSpec, unknown_fields},
 };
 
 #[derive(Debug)]
@@ -30,11 +32,11 @@ impl PipelineService {
         }
     }
 
-    // Helper to map PipelineWithPlugins to PipelineResponseDto
-    fn map_db_pipeline_to_response(
+    // Helper to map PipelineWithPlugins to PipelineDto
+    fn map_db_pipeline_to_dto(
         &self,
         db_pipeline: PipelineWithPlugins,
-    ) -> Result<PipelineResponseDto, ApiError> {
+    ) -> Result<PipelineDto, ApiError> {
         let mut plugin_dtos: Vec<PipelinePluginConfigDto> = Vec::new();
         for plugin_config in db_pipeline.plugins {
             // Here, we might want to validate/deserialize config_data if it's for model-router
@@ -55,7 +57,7 @@ impl PipelineService {
             });
         }
 
-        Ok(PipelineResponseDto {
+        Ok(PipelineDto {
             id: db_pipeline.id,
             name: db_pipeline.name,
             pipeline_type: db_pipeline.pipeline_type,
@@ -92,11 +94,7 @@ impl PipelineService {
             match plugin_dto.plugin_type {
                 PluginType::ModelRouter => {
                     let model_router_config: ModelRouterConfigDto =
-                        serde_json::from_value(plugin_dto.config_data.clone()).map_err(|e| {
-                            ApiError::ValidationError(format!(
-                                "Invalid model-router config_data: {e}"
-                            ))
-                        })?;
+                        Self::parse_plugin_config(plugin_dto)?;
                     for model_entry in model_router_config.models {
                         if self
                             .model_definition_repo
@@ -112,75 +110,97 @@ impl PipelineService {
                     }
                 }
                 PluginType::Logging => {
-                    let _logging_config: LoggingConfigDto =
-                        serde_json::from_value(plugin_dto.config_data.clone()).map_err(|e| {
-                            ApiError::ValidationError(format!("Invalid logging config_data: {e}"))
-                        })?;
-                    // Additional validation for logging config can be added here
+                    Self::parse_plugin_config::<LoggingConfigDto>(plugin_dto)?;
                 }
                 PluginType::Tracing => {
-                    let _tracing_config: TracingConfigDto =
-                        serde_json::from_value(plugin_dto.config_data.clone()).map_err(|e| {
-                            ApiError::ValidationError(format!("Invalid tracing config_data: {e}"))
-                        })?;
-                    // Additional validation for tracing config can be added here
+                    Self::parse_plugin_config::<TracingConfigDto>(plugin_dto)?;
                 }
             }
         }
         Ok(())
     }
 
+    /// Parses a plugin's `config_data` as its typed config.
+    ///
+    /// For plugins that hold secrets, fields the type does not have are rejected:
+    /// `config_data` is stored as sent, so an unknown field next to a credential could hold
+    /// another one that reads would not know to redact. Other plugins stay lenient, since
+    /// existing clients send fields the gateway ignores (e.g. model-router `weight`).
+    fn parse_plugin_config<T: DeserializeOwned + Serialize>(
+        plugin: &PipelinePluginConfigDto,
+    ) -> Result<T, ApiError> {
+        let plugin_type = &plugin.plugin_type;
+        let invalid = |e: String| {
+            ApiError::ValidationError(format!("Invalid {plugin_type} config_data: {e}"))
+        };
+
+        let config: T = serde_json::from_value(plugin.config_data.clone())
+            .map_err(|e| invalid(e.to_string()))?;
+        if !SecretSpec::for_plugin(plugin_type).secret_fields.is_empty() {
+            let unknown = unknown_fields(&plugin.config_data, &serde_json::to_value(&config)?);
+            if !unknown.is_empty() {
+                return Err(invalid(format!("unknown field(s): {}", unknown.join(", "))));
+            }
+        }
+        Ok(config)
+    }
+
     pub async fn create_pipeline(
         &self,
-        request: CreatePipelineRequestDto,
-    ) -> Result<PipelineResponseDto, ApiError> {
+        mut request: CreatePipelineRequestDto,
+    ) -> Result<PipelineDto, ApiError> {
+        // A new pipeline has no stored secrets, so a redacted placeholder can't be resolved.
+        for plugin in &mut request.plugins {
+            SecretSpec::for_plugin(&plugin.plugin_type)
+                .restore(&mut plugin.config_data, None)
+                .map_err(|e| {
+                    ApiError::ValidationError(format!("{} plugin: {e}", plugin.plugin_type))
+                })?;
+        }
         // Use the more specific validation method for creation
         self.validate_pipeline_for_creation(&request.name, &request.plugins)
             .await?;
         let created_db_pipeline = self.repo.create_pipeline_with_plugins(&request).await?;
-        self.map_db_pipeline_to_response(created_db_pipeline)
+        self.map_db_pipeline_to_dto(created_db_pipeline)
     }
 
-    pub async fn get_pipeline(&self, id: Uuid) -> Result<PipelineResponseDto, ApiError> {
+    pub async fn get_pipeline(&self, id: Uuid) -> Result<PipelineDto, ApiError> {
         let db_pipeline = self.repo.find_pipeline_by_id(id).await?;
         match db_pipeline {
-            Some(p) => self.map_db_pipeline_to_response(p),
+            Some(p) => self.map_db_pipeline_to_dto(p),
             None => Err(ApiError::NotFound(format!(
                 "Pipeline with ID {id} not found"
             ))),
         }
     }
 
-    pub async fn get_pipeline_by_name(&self, name: &str) -> Result<PipelineResponseDto, ApiError> {
+    pub async fn get_pipeline_by_name(&self, name: &str) -> Result<PipelineDto, ApiError> {
         let db_pipeline = self.repo.find_pipeline_by_name(name).await?;
         match db_pipeline {
-            Some(p) => self.map_db_pipeline_to_response(p),
+            Some(p) => self.map_db_pipeline_to_dto(p),
             None => Err(ApiError::NotFound(format!(
                 "Pipeline with name '{name}' not found"
             ))),
         }
     }
 
-    pub async fn list_pipelines(&self) -> Result<Vec<PipelineResponseDto>, ApiError> {
+    pub async fn list_pipelines(&self) -> Result<Vec<PipelineDto>, ApiError> {
         let db_pipelines = self.repo.list_pipelines().await?;
         db_pipelines
             .into_iter()
-            .map(|p| self.map_db_pipeline_to_response(p))
+            .map(|p| self.map_db_pipeline_to_dto(p))
             .collect()
     }
 
     pub async fn update_pipeline(
         &self,
         id: Uuid,
-        request: UpdatePipelineRequestDto,
-    ) -> Result<PipelineResponseDto, ApiError> {
+        mut request: UpdatePipelineRequestDto,
+    ) -> Result<PipelineDto, ApiError> {
         // Ensure pipeline exists before update
-        let existing_pipeline_opt = self.repo.find_pipeline_by_id(id).await?;
-        if existing_pipeline_opt.is_none() {
-            return Err(ApiError::NotFound(format!(
-                "Pipeline with ID {id} not found for update"
-            )));
-        }
+        let existing_pipeline = self.repo.find_pipeline_by_id(id).await?.ok_or_else(|| {
+            ApiError::NotFound(format!("Pipeline with ID {id} not found for update"))
+        })?;
 
         // Validate new name uniqueness if name is being changed
         if let Some(new_name) = &request.name {
@@ -195,11 +215,27 @@ impl PipelineService {
         }
 
         // Only validate plugins if they are provided in the request
-        if let Some(plugins) = &request.plugins {
+        if let Some(plugins) = &mut request.plugins {
+            // Reads return literal secrets as a placeholder; resolve the ones sent back
+            // against the stored config. Plugins are unique per type within a pipeline.
+            for plugin in plugins.iter_mut() {
+                let plugin_type = plugin.plugin_type.to_string();
+                let stored = existing_pipeline
+                    .plugins
+                    .iter()
+                    .find(|p| p.plugin_type == plugin_type)
+                    .map(|p| &p.config_data);
+                SecretSpec::for_plugin(&plugin.plugin_type)
+                    .restore(&mut plugin.config_data, stored)
+                    .map_err(|e| ApiError::ValidationError(format!("{plugin_type} plugin: {e}")))?;
+            }
             self.validate_plugins_config(plugins).await?;
         }
-        let updated_db_pipeline = self.repo.update_pipeline(id, &request).await?;
-        self.map_db_pipeline_to_response(updated_db_pipeline)
+        let updated_db_pipeline = self
+            .repo
+            .update_pipeline(id, &request, existing_pipeline.updated_at)
+            .await?;
+        self.map_db_pipeline_to_dto(updated_db_pipeline)
     }
 
     pub async fn delete_pipeline(&self, id: Uuid) -> Result<(), ApiError> {

@@ -1,10 +1,8 @@
+use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use sqlx::{PgPool, Result, query, query_as, types::Uuid};
 
-use crate::management::{
-    db::models::Provider,
-    dto::{CreateProviderRequest, UpdateProviderRequest},
-};
+use crate::management::{db::models::Provider, dto::CreateProviderRequest};
 
 // We might need CreateProviderRequest or similar DTOs if we pass parts of them directly,
 // or we pass decomposed values (name, provider_type string, config_details JsonValue).
@@ -102,55 +100,34 @@ impl ProviderRepository {
         .await
     }
 
+    /// Updates the provider if it is still at `expected_updated_at`, the version the caller
+    /// read. `None` arguments keep the stored value. Returns `None` if the row was changed
+    /// (or deleted) since it was read.
     pub async fn update(
         &self,
         id: Uuid,
-        data: &UpdateProviderRequest,
-        config_json_value_opt: Option<JsonValue>,
+        name: Option<&str>,
+        config_details: Option<JsonValue>,
+        enabled: Option<bool>,
+        expected_updated_at: DateTime<Utc>,
     ) -> Result<Option<Provider>> {
-        // Fetch current and merge, or use COALESCE intelligently
-        // For simplicity, this query relies on COALESCE for all fields in data.
-        // If a field in `data` is None, COALESCE will keep the existing DB value.
-        // If config_json_value_opt is None, it means config is not being updated.
-        // If config_json_value_opt is Some(JsonValue::Null), it means clear it.
-        // If config_json_value_opt is Some(ActualValue), it means update it.
-
-        // We need to handle config_details carefully because COALESCE won't distinguish between
-        // not providing the field (keep current) vs. providing null (set to null).
-        // The current query_as! macro might not easily support conditional SET clauses.
-        // A more robust way would be to build the query string dynamically or fetch and merge, then save.
-        // For now, let's assume service layer prepares `config_json_value_opt` to be Some(value) or None (meaning no change to config_details).
-        // And if user wants to set config_details to NULL, they'd pass Some(JsonValue::Null)
-
-        let current_provider = self
-            .find_by_id(id)
-            .await?
-            .ok_or_else(|| sqlx::Error::RowNotFound)?;
-
-        let name_to_update = data.name.as_ref().unwrap_or(&current_provider.name);
-        let enabled_to_update = data.enabled.unwrap_or(current_provider.enabled);
-
-        let final_config_details: JsonValue = match config_json_value_opt {
-            Some(new_val) => new_val,                        // new_val is JsonValue
-            None => current_provider.config_details.clone(), // current_provider.config_details is JsonValue, clone it
-        };
-
         query_as!(
             Provider,
             r#"
             UPDATE hub_llmgateway_providers
             SET
-                name = $1,
-                config_details = $2,
-                enabled = $3,
+                name = COALESCE($1, name),
+                config_details = COALESCE($2, config_details),
+                enabled = COALESCE($3, enabled),
                 updated_at = now()
-            WHERE id = $4
+            WHERE id = $4 AND updated_at = $5
             RETURNING id, name, provider_type, config_details, enabled, created_at, updated_at
             "#,
-            name_to_update,
-            final_config_details, // This is Option<JsonValue>
-            enabled_to_update,
-            id
+            name,
+            config_details,
+            enabled,
+            id,
+            expected_updated_at
         )
         .fetch_optional(&self.pool)
         .await

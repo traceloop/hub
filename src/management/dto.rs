@@ -141,43 +141,13 @@ impl<'de> serde::Deserialize<'de> for CreateProviderRequest {
 
         let helper = CreateProviderRequestHelper::deserialize(deserializer)?;
 
-        let config = match helper.provider_type {
-            ProviderType::OpenAI => {
-                let config: OpenAIProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize OpenAI config: {e}"))
-                    })?;
-                ProviderConfig::OpenAI(config)
-            }
-            ProviderType::Azure => {
-                let config: AzureProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Azure config: {e}"))
-                    })?;
-                ProviderConfig::Azure(config)
-            }
-            ProviderType::Anthropic => {
-                let config: AnthropicProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Anthropic config: {e}"))
-                    })?;
-                ProviderConfig::Anthropic(config)
-            }
-            ProviderType::Bedrock => {
-                let config: BedrockProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Bedrock config: {e}"))
-                    })?;
-                ProviderConfig::Bedrock(config)
-            }
-            ProviderType::VertexAI => {
-                let config: VertexAIProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize VertexAI config: {e}"))
-                    })?;
-                ProviderConfig::VertexAI(config)
-            }
-        };
+        let config = ProviderConfig::from_json_strict(&helper.provider_type, helper.config)
+            .map_err(|e| {
+                D::Error::custom(format!(
+                    "Failed to deserialize {} config: {e}",
+                    helper.provider_type
+                ))
+            })?;
 
         Ok(CreateProviderRequest {
             name: helper.name,
@@ -189,66 +159,158 @@ impl<'de> serde::Deserialize<'de> for CreateProviderRequest {
 }
 
 /// Request payload for updating an existing provider configuration.
-#[derive(Serialize, Debug, ToSchema)]
+#[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct UpdateProviderRequest {
     /// A new unique, user-friendly name for this provider configuration.
     pub name: Option<String>,
-    /// The new specific configuration details. The 'type' within this config
-    /// must match the existing provider's type.
-    pub config: Option<ProviderConfig>,
+    /// The new configuration, replacing the stored one. It is validated against the existing
+    /// provider's type. A secret field holding the `"<Redacted>"` placeholder returned by
+    /// reads keeps its stored value, unless the request also changes where that secret is
+    /// sent (e.g. `base_url`), in which case the actual value must be sent. Fields that are
+    /// left out are removed.
+    #[schema(value_type = Option<ProviderConfig>)]
+    pub config: Option<serde_json::Value>,
     /// Whether this provider configuration should be enabled.
     pub enabled: Option<bool>,
 }
 
-impl<'de> serde::Deserialize<'de> for UpdateProviderRequest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::Error;
-
-        #[derive(serde::Deserialize)]
-        struct UpdateProviderRequestHelper {
-            name: Option<String>,
-            config: Option<serde_json::Value>,
-            enabled: Option<bool>,
+impl SecretObject {
+    /// Returns a copy safe to return to API callers: a literal's value is replaced with
+    /// [`REDACTED`](super::redaction::REDACTED); references are returned as-is.
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::Literal { encrypted, .. } => Self::Literal {
+                value: super::redaction::REDACTED.to_string(),
+                encrypted: *encrypted,
+            },
+            other => other.clone(),
         }
+    }
+}
 
-        let helper = UpdateProviderRequestHelper::deserialize(deserializer)?;
-
-        // For update requests, we can't determine the provider type from the request alone
-        // So we'll just store the config as a raw value and let the service layer handle it
-        let config = helper
-            .config
-            .map(|config_value| {
-                // We'll try to deserialize as untagged enum, but this might still have ambiguity
-                // The service layer should handle this by using the existing provider's type
-                serde_json::from_value(config_value)
-                    .map_err(|e| D::Error::custom(format!("Failed to deserialize config: {e}")))
-            })
-            .transpose()?;
-
-        Ok(UpdateProviderRequest {
-            name: helper.name,
-            config,
-            enabled: helper.enabled,
+impl ProviderConfig {
+    /// Deserializes a config using the provider's type, avoiding the ambiguity of the
+    /// untagged enum (e.g. `{}` would otherwise parse as VertexAI).
+    pub fn from_json(
+        provider_type: &ProviderType,
+        value: serde_json::Value,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(match provider_type {
+            ProviderType::OpenAI => Self::OpenAI(serde_json::from_value(value)?),
+            ProviderType::Azure => Self::Azure(serde_json::from_value(value)?),
+            ProviderType::Anthropic => Self::Anthropic(serde_json::from_value(value)?),
+            ProviderType::Bedrock => Self::Bedrock(serde_json::from_value(value)?),
+            ProviderType::VertexAI => Self::VertexAI(serde_json::from_value(value)?),
         })
     }
+
+    /// Like [`from_json`](Self::from_json), but rejects fields the provider type does not
+    /// have instead of dropping them. Use for configs sent by API callers.
+    pub fn from_json_strict(
+        provider_type: &ProviderType,
+        value: serde_json::Value,
+    ) -> Result<Self, String> {
+        let config = Self::from_json(provider_type, value.clone()).map_err(|e| e.to_string())?;
+        let canonical = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+        let unknown = super::redaction::unknown_fields(&value, &canonical);
+        if !unknown.is_empty() {
+            return Err(format!("unknown field(s): {}", unknown.join(", ")));
+        }
+        Ok(config)
+    }
+
+    /// Checks rules the field types alone don't enforce. Use for configs sent by API callers.
+    ///
+    /// Bedrock needs either both AWS keys or `use_iam_role: true`: the gateway has no other
+    /// way to authenticate, and fails when it builds the client for a config with neither.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Bedrock(c) = self {
+            let has_keys = c.aws_access_key_id.is_some() && c.aws_secret_access_key.is_some();
+            if !has_keys && c.use_iam_role != Some(true) {
+                return Err(
+                    "set both `aws_access_key_id` and `aws_secret_access_key`, or `use_iam_role: true`"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a copy with every literal secret value replaced by the redacted placeholder.
+    pub fn redacted(&self) -> Self {
+        let redact_opt = |s: &Option<SecretObject>| s.as_ref().map(SecretObject::redacted);
+        match self {
+            Self::OpenAI(c) => Self::OpenAI(OpenAIProviderConfig {
+                api_key: c.api_key.redacted(),
+                ..c.clone()
+            }),
+            Self::Azure(c) => Self::Azure(AzureProviderConfig {
+                api_key: c.api_key.redacted(),
+                ..c.clone()
+            }),
+            Self::Anthropic(c) => Self::Anthropic(AnthropicProviderConfig {
+                api_key: c.api_key.redacted(),
+            }),
+            Self::Bedrock(c) => Self::Bedrock(BedrockProviderConfig {
+                aws_access_key_id: redact_opt(&c.aws_access_key_id),
+                aws_secret_access_key: redact_opt(&c.aws_secret_access_key),
+                aws_session_token: redact_opt(&c.aws_session_token),
+                ..c.clone()
+            }),
+            Self::VertexAI(c) => Self::VertexAI(VertexAIProviderConfig {
+                api_key: redact_opt(&c.api_key),
+                ..c.clone()
+            }),
+        }
+    }
+}
+
+// --- Internal Provider DTO ---
+
+/// A provider configuration including its secrets. Internal use only (e.g. resolving
+/// credentials for the live gateway config) — never serialize this to API callers;
+/// convert it to [`ProviderResponse`] instead.
+#[derive(Debug, PartialEq, Clone)]
+pub struct ProviderDto {
+    pub id: Uuid,
+    pub name: String,
+    pub provider_type: ProviderType,
+    pub config: ProviderConfig,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 // --- API Response DTO ---
 
 /// Response payload representing a provider configuration.
+/// Literal secret values (API keys, AWS credentials) in `config` are replaced with
+/// `"<Redacted>"`; secret references (kubernetes, environment) are returned as-is.
 #[derive(Debug, Serialize, ToSchema, PartialEq, Clone)]
 pub struct ProviderResponse {
     pub id: Uuid,
     pub name: String,
     #[schema(value_type = String)]
     pub provider_type: ProviderType,
+    /// Provider configuration. Literal secret values are returned as `"<Redacted>"`.
     pub config: ProviderConfig,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl From<ProviderDto> for ProviderResponse {
+    fn from(dto: ProviderDto) -> Self {
+        Self {
+            id: dto.id,
+            name: dto.name,
+            provider_type: dto.provider_type,
+            config: dto.config.redacted(),
+            enabled: dto.enabled,
+            created_at: dto.created_at,
+            updated_at: dto.updated_at,
+        }
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for ProviderResponse {
@@ -270,44 +332,13 @@ impl<'de> serde::Deserialize<'de> for ProviderResponse {
         }
 
         let helper = ProviderResponseHelper::deserialize(deserializer)?;
-
-        let config = match helper.provider_type {
-            ProviderType::OpenAI => {
-                let config: OpenAIProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize OpenAI config: {e}"))
-                    })?;
-                ProviderConfig::OpenAI(config)
-            }
-            ProviderType::Azure => {
-                let config: AzureProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Azure config: {e}"))
-                    })?;
-                ProviderConfig::Azure(config)
-            }
-            ProviderType::Anthropic => {
-                let config: AnthropicProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Anthropic config: {e}"))
-                    })?;
-                ProviderConfig::Anthropic(config)
-            }
-            ProviderType::Bedrock => {
-                let config: BedrockProviderConfig =
-                    serde_json::from_value(helper.config).map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize Bedrock config: {e}"))
-                    })?;
-                ProviderConfig::Bedrock(config)
-            }
-            ProviderType::VertexAI => {
-                let config: VertexAIProviderConfig = serde_json::from_value(helper.config)
-                    .map_err(|e| {
-                        D::Error::custom(format!("Failed to deserialize VertexAI config: {e}"))
-                    })?;
-                ProviderConfig::VertexAI(config)
-            }
-        };
+        let config =
+            ProviderConfig::from_json(&helper.provider_type, helper.config).map_err(|e| {
+                D::Error::custom(format!(
+                    "Failed to deserialize {} config: {e}",
+                    helper.provider_type
+                ))
+            })?;
 
         Ok(ProviderResponse {
             id: helper.id,
@@ -515,22 +546,282 @@ pub struct UpdatePipelineRequestDto {
     pub enabled: Option<bool>,
 }
 
+/// A pipeline including the secrets in its plugin configs. Internal use only (e.g. resolving
+/// credentials for the live gateway config) — never serialize this to API callers;
+/// convert it to [`PipelineResponseDto`] instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineDto {
+    pub id: Uuid,
+    pub name: String,
+    pub pipeline_type: String,
+    pub description: Option<String>,
+    pub plugins: Vec<PipelinePluginConfigDto>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Response payload representing a pipeline.
+/// Literal secret values in plugin `config_data` (e.g. the tracing plugin's `api_key`) are
+/// replaced with `"<Redacted>"`; secret references (kubernetes, environment) are returned as-is.
 #[derive(Debug, Serialize, Deserialize, Clone, ToSchema, PartialEq)]
 pub struct PipelineResponseDto {
     pub id: Uuid,
     pub name: String,
     pub pipeline_type: String,
     pub description: Option<String>,
-    pub plugins: Vec<PipelinePluginConfigDto>, // For simplicity, returning the same DTO used in create/update. Could be a different one if needed.
+    pub plugins: Vec<PipelinePluginConfigDto>,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+/// The fields of a stored tracing config that [`TracingConfigDto`] has.
+///
+/// A row that doesn't parse (written outside the API) is not returned as stored: only
+/// `endpoint` and `api_key` are kept, and an `api_key` that isn't a [`SecretObject`] (e.g. a
+/// bare string) is replaced with the redacted placeholder, since redaction can't recognize it.
+fn known_tracing_fields(config: &serde_json::Value) -> serde_json::Value {
+    if let Ok(known) = serde_json::from_value::<TracingConfigDto>(config.clone())
+        .and_then(|config| serde_json::to_value(&config))
+    {
+        return known;
+    }
+    let mut known = serde_json::Map::new();
+    if let Some(endpoint) = config.get("endpoint") {
+        known.insert("endpoint".to_string(), endpoint.clone());
+    }
+    if let Some(api_key) = config.get("api_key") {
+        let api_key = serde_json::from_value::<SecretObject>(api_key.clone())
+            .and_then(|secret| serde_json::to_value(&secret))
+            .unwrap_or_else(|_| serde_json::Value::String(super::redaction::REDACTED.to_string()));
+        known.insert("api_key".to_string(), api_key);
+    }
+    serde_json::Value::Object(known)
+}
+
+impl From<PipelineDto> for PipelineResponseDto {
+    fn from(dto: PipelineDto) -> Self {
+        let plugins = dto
+            .plugins
+            .into_iter()
+            .map(|mut plugin| {
+                // Tracing writes reject fields the type does not have, so don't return
+                // ones a row stored before that check may hold: the client would send
+                // them back and the update would fail.
+                if plugin.plugin_type == PluginType::Tracing {
+                    plugin.config_data = known_tracing_fields(&plugin.config_data);
+                }
+                super::redaction::redact_literal_secrets(&mut plugin.config_data);
+                plugin
+            })
+            .collect();
+        Self {
+            id: dto.id,
+            name: dto.name,
+            pipeline_type: dto.pipeline_type,
+            description: dto.description,
+            plugins,
+            enabled: dto.enabled,
+            created_at: dto.created_at,
+            updated_at: dto.updated_at,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_provider_response_redacts_literal_secrets() {
+        let dto = |config| ProviderDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            provider_type: ProviderType::Bedrock,
+            config,
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let redacted = SecretObject::literal(crate::management::redaction::REDACTED.to_string());
+
+        let openai = ProviderResponse::from(dto(ProviderConfig::OpenAI(OpenAIProviderConfig {
+            api_key: SecretObject::literal("sk-secret".to_string()),
+            organization_id: Some("org".to_string()),
+            base_url: None,
+        })));
+        assert_eq!(
+            openai.config,
+            ProviderConfig::OpenAI(OpenAIProviderConfig {
+                api_key: redacted.clone(),
+                organization_id: Some("org".to_string()),
+                base_url: None,
+            })
+        );
+        assert!(
+            !serde_json::to_string(&openai)
+                .unwrap()
+                .contains("sk-secret")
+        );
+
+        // Only literals are redacted; env / k8s references are kept.
+        let env = SecretObject::environment("AWS_KEY".to_string());
+        let k8s = SecretObject::kubernetes("aws".to_string(), "secret".to_string(), None);
+        let bedrock = ProviderResponse::from(dto(ProviderConfig::Bedrock(BedrockProviderConfig {
+            aws_access_key_id: Some(env.clone()),
+            aws_secret_access_key: Some(k8s.clone()),
+            aws_session_token: Some(SecretObject::literal("token".to_string())),
+            region: "us-east-1".to_string(),
+            use_iam_role: Some(false),
+            inference_profile_id: None,
+        })));
+        assert_eq!(
+            bedrock.config,
+            ProviderConfig::Bedrock(BedrockProviderConfig {
+                aws_access_key_id: Some(env),
+                aws_secret_access_key: Some(k8s),
+                aws_session_token: Some(redacted),
+                region: "us-east-1".to_string(),
+                use_iam_role: Some(false),
+                inference_profile_id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_pipeline_response_redacts_literal_secrets() {
+        let plugin = |config_data| PipelinePluginConfigDto {
+            plugin_type: PluginType::Tracing,
+            config_data,
+            enabled: true,
+            order_in_pipeline: 0,
+        };
+        let now = Utc::now();
+        let pipeline = PipelineResponseDto::from(PipelineDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            pipeline_type: "chat".to_string(),
+            description: None,
+            plugins: vec![
+                plugin(serde_json::json!({
+                    "endpoint": "http://trace",
+                    "api_key": {"type": "literal", "value": "tl_secret"}
+                })),
+                plugin(serde_json::json!({
+                    "endpoint": "http://trace",
+                    "api_key": {"type": "environment", "variable_name": "TL_KEY"}
+                })),
+            ],
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        });
+
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            serde_json::json!({
+                "endpoint": "http://trace",
+                "api_key": {"type": "literal", "value": crate::management::redaction::REDACTED}
+            })
+        );
+        assert_eq!(
+            pipeline.plugins[1].config_data,
+            serde_json::json!({
+                "endpoint": "http://trace",
+                "api_key": {"type": "environment", "variable_name": "TL_KEY"}
+            })
+        );
+    }
+
+    #[test]
+    fn test_pipeline_response_drops_unknown_tracing_fields() {
+        let now = Utc::now();
+        let plugin = |plugin_type, config_data| PipelinePluginConfigDto {
+            plugin_type,
+            config_data,
+            enabled: true,
+            order_in_pipeline: 0,
+        };
+        let pipeline = PipelineResponseDto::from(PipelineDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            pipeline_type: "chat".to_string(),
+            description: None,
+            plugins: vec![
+                plugin(
+                    PluginType::Tracing,
+                    serde_json::json!({
+                        "endpoint": "http://trace",
+                        "api_key": {"type": "literal", "value": "tl_secret"},
+                        "headers": {"x-key": {"type": "literal", "value": "legacy"}}
+                    }),
+                ),
+                // Lenient plugins keep the fields the gateway ignores.
+                plugin(
+                    PluginType::ModelRouter,
+                    serde_json::json!({"models": [{"key": "a", "priority": 0, "weight": 1}]}),
+                ),
+            ],
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        });
+
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            serde_json::json!({
+                "endpoint": "http://trace",
+                "api_key": {"type": "literal", "value": crate::management::redaction::REDACTED}
+            })
+        );
+        assert_eq!(
+            pipeline.plugins[1].config_data,
+            serde_json::json!({"models": [{"key": "a", "priority": 0, "weight": 1}]})
+        );
+    }
+
+    #[test]
+    fn test_unparseable_tracing_row_returns_only_known_fields() {
+        use crate::management::redaction::REDACTED;
+        // Neither row parses as `TracingConfigDto`.
+        let bare_string_key = serde_json::json!({
+            "endpoint": "http://trace",
+            "api_key": "tl_bare_secret",
+            "headers": {"x-key": "legacy"}
+        });
+        let missing_endpoint = serde_json::json!({
+            "api_key": {"type": "literal", "value": "tl_secret"},
+            "headers": {"x-key": "legacy"}
+        });
+        let pipeline = PipelineResponseDto::from(PipelineDto {
+            id: Uuid::nil(),
+            name: "p".to_string(),
+            pipeline_type: "chat".to_string(),
+            description: None,
+            plugins: [bare_string_key, missing_endpoint]
+                .into_iter()
+                .map(|config_data| PipelinePluginConfigDto {
+                    plugin_type: PluginType::Tracing,
+                    config_data,
+                    enabled: true,
+                    order_in_pipeline: 0,
+                })
+                .collect(),
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            serde_json::json!({"endpoint": "http://trace", "api_key": REDACTED})
+        );
+        assert_eq!(
+            pipeline.plugins[1].config_data,
+            serde_json::json!({"api_key": {"type": "literal", "value": REDACTED}})
+        );
+    }
     use serde_json::json;
 
     #[test]

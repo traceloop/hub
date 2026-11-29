@@ -33,7 +33,7 @@ async fn create_pipeline_handler(
     Json(payload): Json<CreatePipelineRequestDto>,
 ) -> Result<(StatusCode, Json<PipelineResponseDto>), ApiError> {
     let result = app_state.pipeline_service.create_pipeline(payload).await?;
-    Ok((StatusCode::CREATED, Json(result)))
+    Ok((StatusCode::CREATED, Json(result.into())))
 }
 
 #[utoipa::path(
@@ -50,7 +50,7 @@ async fn list_pipelines_handler(
     State(app_state): State<AppState>,
 ) -> Result<Json<Vec<PipelineResponseDto>>, ApiError> {
     let result = app_state.pipeline_service.list_pipelines().await?;
-    Ok(Json(result))
+    Ok(Json(result.into_iter().map(Into::into).collect()))
 }
 
 #[utoipa::path(
@@ -72,7 +72,7 @@ async fn get_pipeline_handler(
     Path(id): Path<Uuid>,
 ) -> Result<Json<PipelineResponseDto>, ApiError> {
     let result = app_state.pipeline_service.get_pipeline(id).await?;
-    Ok(Json(result))
+    Ok(Json(result.into()))
 }
 
 #[utoipa::path(
@@ -97,7 +97,7 @@ async fn get_pipeline_by_name_handler(
         .pipeline_service
         .get_pipeline_by_name(&name)
         .await?;
-    Ok(Json(result))
+    Ok(Json(result.into()))
 }
 
 #[utoipa::path(
@@ -111,7 +111,7 @@ async fn get_pipeline_by_name_handler(
         (status = 200, description = "Pipeline updated successfully", body = PipelineResponseDto),
         (status = 400, description = "Invalid request", body = ApiError),
         (status = 404, description = "Pipeline not found", body = ApiError),
-        (status = 409, description = "Conflict - pipeline name already exists", body = ApiError),
+        (status = 409, description = "Conflict - pipeline name already exists, or the pipeline was changed by another request while this update was being applied (fetch it again and retry)", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError)
     ),
     tag = "Pipelines"
@@ -126,7 +126,7 @@ async fn update_pipeline_handler(
         .pipeline_service
         .update_pipeline(id, payload)
         .await?;
-    Ok(Json(result))
+    Ok(Json(result.into()))
 }
 
 #[utoipa::path(

@@ -21,6 +21,7 @@ use hub_lib::management::{
     },
     errors::ApiError,
     management_api_bundle,
+    redaction::REDACTED,
 };
 use serde_json::json;
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions, types::Uuid};
@@ -624,16 +625,13 @@ async fn test_create_pipeline_with_tracing_plugin() {
     assert!(tracing_plugin.enabled);
     assert_eq!(tracing_plugin.order_in_pipeline, 1);
 
-    // Verify the config_data can be deserialized to TracingConfigDto
-    let tracing_config: TracingConfigDto =
-        serde_json::from_value(tracing_plugin.config_data.clone()).unwrap();
+    // The literal api_key must not be returned to callers
     assert_eq!(
-        tracing_config.endpoint,
-        "http://trace.example.com/v1/traces"
-    );
-    assert_eq!(
-        tracing_config.api_key,
-        SecretObject::literal("test-api-key".to_string())
+        tracing_plugin.config_data,
+        json!({
+            "endpoint": "http://trace.example.com/v1/traces",
+            "api_key": {"type": "literal", "value": REDACTED}
+        })
     );
 }
 
@@ -918,16 +916,300 @@ async fn test_update_pipeline_with_logging_and_tracing() {
         .iter()
         .find(|p| p.plugin_type == PluginType::Tracing)
         .unwrap();
-    let tracing_config: TracingConfigDto =
-        serde_json::from_value(tracing_plugin.config_data.clone()).unwrap();
+    // The literal api_key must not be returned to callers
     assert_eq!(
-        tracing_config.endpoint,
-        "http://updated-trace.example.com/v1/traces"
+        tracing_plugin.config_data,
+        json!({
+            "endpoint": "http://updated-trace.example.com/v1/traces",
+            "api_key": {"type": "literal", "value": REDACTED}
+        })
     );
+}
+
+async fn stored_plugin_config(
+    pool: &PgPool,
+    pipeline_id: Uuid,
+    plugin_type: &str,
+) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT config_data FROM hub_llmgateway_pipeline_plugin_configs WHERE pipeline_id = $1 AND plugin_type = $2",
+    )
+    .bind(pipeline_id)
+    .bind(plugin_type)
+    .fetch_one(pool)
+    .await
+    .expect("Failed to fetch plugin config from DB")
+}
+
+#[tokio::test]
+async fn test_pipeline_get_then_put_round_trip_keeps_tracing_secrets() {
+    let (server, pool, _container) = setup_test_environment().await;
+
+    let tracing_config = json!({
+        "endpoint": "http://trace.example.com/v1/traces",
+        "api_key": {"type": "literal", "value": "tl-real-secret"}
+    });
+    let pipeline_req = CreatePipelineRequestDto {
+        name: format!("Round Trip Pipeline {}", Uuid::new_v4()),
+        pipeline_type: "chat".to_string(),
+        description: None,
+        plugins: vec![PipelinePluginConfigDto {
+            plugin_type: PluginType::Tracing,
+            config_data: tracing_config.clone(),
+            enabled: true,
+            order_in_pipeline: 1,
+        }],
+        enabled: true,
+    };
+    let created: PipelineResponseDto = server
+        .post("/api/v1/management/pipelines")
+        .json(&pipeline_req)
+        .await
+        .json();
+
+    let get_response = server
+        .get(&format!("/api/v1/management/pipelines/{}", created.id))
+        .await;
+    let list_response = server.get("/api/v1/management/pipelines").await;
+    get_response.assert_status_ok();
+    list_response.assert_status_ok();
+    for body in [get_response.text(), list_response.text()] {
+        assert!(!body.contains("tl-real-secret"), "secret leaked: {body}");
+    }
+    let listed = list_response
+        .json::<Vec<PipelineResponseDto>>()
+        .into_iter()
+        .find(|p| p.id == created.id)
+        .expect("created pipeline missing from list");
+    let fetched: PipelineResponseDto = get_response.json();
+    for pipeline in [&fetched, &listed] {
+        assert_eq!(
+            pipeline.plugins[0].config_data,
+            json!({
+                "endpoint": "http://trace.example.com/v1/traces",
+                "api_key": {"type": "literal", "value": REDACTED}
+            })
+        );
+    }
+
+    // Fetch, modify, send back: the documented update flow.
+    let mut plugins = fetched.plugins.clone();
+    plugins[0].order_in_pipeline = 5;
+    let put_response = server
+        .put(&format!("/api/v1/management/pipelines/{}", created.id))
+        .json(&UpdatePipelineRequestDto {
+            name: None,
+            pipeline_type: None,
+            description: None,
+            plugins: Some(plugins),
+            enabled: None,
+        })
+        .await;
+    put_response.assert_status_ok();
+    assert!(!put_response.text().contains("tl-real-secret"));
     assert_eq!(
-        tracing_config.api_key,
-        SecretObject::literal("updated-key".to_string())
+        stored_plugin_config(&pool, created.id, "tracing").await,
+        tracing_config
     );
+
+    // The stored key can't be carried to a new endpoint, redacted or left out.
+    let url = format!("/api/v1/management/pipelines/{}", created.id);
+    for config_data in [
+        json!({
+            "endpoint": "http://attacker.example.com",
+            "api_key": {"type": "literal", "value": REDACTED}
+        }),
+        json!({"endpoint": "http://attacker.example.com"}),
+    ] {
+        let put_response = server
+            .put(&url)
+            .json(&json!({"plugins": [{"plugin_type": "tracing", "config_data": config_data}]}))
+            .await;
+        put_response.assert_status(StatusCode::BAD_REQUEST);
+        assert_eq!(
+            stored_plugin_config(&pool, created.id, "tracing").await,
+            tracing_config
+        );
+    }
+
+    // Sending the actual key along with the new endpoint is fine.
+    let new_config = json!({
+        "endpoint": "http://new-trace.example.com",
+        "api_key": {"type": "literal", "value": "tl-real-secret"}
+    });
+    let put_response = server
+        .put(&url)
+        .json(&json!({"plugins": [{"plugin_type": "tracing", "config_data": new_config}]}))
+        .await;
+    put_response.assert_status_ok();
+    assert_eq!(
+        stored_plugin_config(&pool, created.id, "tracing").await,
+        new_config
+    );
+}
+
+#[tokio::test]
+async fn test_pipeline_plugin_config_rejects_unknown_fields() {
+    let (server, _pool, _container) = setup_test_environment().await;
+
+    // config_data is stored as sent, so a field the plugin doesn't have could hold a
+    // credential that reads would return in clear text.
+    let response = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Unknown Field Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat",
+            "plugins": [{
+                "plugin_type": "tracing",
+                "config_data": {
+                    "endpoint": "http://trace.example.com",
+                    "api_key": {"type": "literal", "value": "tl-real-secret"},
+                    "headers": {"authorization": "Bearer abc"}
+                }
+            }]
+        }))
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
+    assert!(response.text().contains("config.headers"));
+}
+
+#[tokio::test]
+async fn test_legacy_tracing_row_with_unknown_fields_round_trips() {
+    let (server, pool, _container) = setup_test_environment().await;
+
+    let created: PipelineResponseDto = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Legacy Tracing Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat",
+            "plugins": [{
+                "plugin_type": "tracing",
+                "config_data": {
+                    "endpoint": "http://trace.example.com",
+                    "api_key": {"type": "literal", "value": "tl-real-secret"}
+                }
+            }]
+        }))
+        .await
+        .json();
+
+    // A row stored before unknown fields were rejected on write.
+    sqlx::query(
+        "UPDATE hub_llmgateway_pipeline_plugin_configs SET config_data = $1 WHERE pipeline_id = $2",
+    )
+    .bind(json!({
+        "endpoint": "http://trace.example.com",
+        "api_key": {"type": "literal", "value": "tl-real-secret"},
+        "headers": {"authorization": {"type": "literal", "value": "legacy-secret"}}
+    }))
+    .bind(created.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let url = format!("/api/v1/management/pipelines/{}", created.id);
+    let get_response = server.get(&url).await;
+    assert!(!get_response.text().contains("headers"));
+    assert!(!get_response.text().contains("legacy-secret"));
+    let fetched: PipelineResponseDto = get_response.json();
+
+    // Fetch, modify, send back must work, and it drops the unknown field from the row.
+    let mut plugins = fetched.plugins;
+    plugins[0].order_in_pipeline = 3;
+    let put_response = server.put(&url).json(&json!({"plugins": plugins})).await;
+    put_response.assert_status_ok();
+    assert_eq!(
+        stored_plugin_config(&pool, created.id, "tracing").await,
+        json!({
+            "endpoint": "http://trace.example.com",
+            "api_key": {"type": "literal", "value": "tl-real-secret"}
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_plugin_without_secret_fields_rejects_literal_secret() {
+    let (server, _pool, _container) = setup_test_environment().await;
+
+    // Reads redact every literal, so one stored here could never be sent back.
+    let response = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Literal In Logging Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat",
+            "plugins": [{
+                "plugin_type": "logging",
+                "config_data": {
+                    "level": "info",
+                    "auth": {"type": "literal", "value": "sk-secret"}
+                }
+            }]
+        }))
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
+    assert!(response.text().contains("config.auth"));
+}
+
+#[tokio::test]
+async fn test_stale_pipeline_update_is_rejected() {
+    use hub_lib::management::db::repositories::pipeline_repository::PipelineRepository;
+    use hub_lib::management::errors::ApiError;
+
+    let (server, pool, _container) = setup_test_environment().await;
+    let created: PipelineResponseDto = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Stale Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat"
+        }))
+        .await
+        .json();
+
+    // Another request updates the pipeline after `created` was read.
+    server
+        .put(&format!("/api/v1/management/pipelines/{}", created.id))
+        .json(&json!({"description": "first"}))
+        .await
+        .assert_status_ok();
+
+    let stale_update = UpdatePipelineRequestDto {
+        name: None,
+        pipeline_type: None,
+        description: Some("stale".to_string()),
+        plugins: None,
+        enabled: None,
+    };
+    let result = PipelineRepository::new(pool.clone())
+        .update_pipeline(created.id, &stale_update, created.updated_at)
+        .await;
+    assert!(matches!(result, Err(ApiError::Conflict(_))), "{result:?}");
+
+    let fetched: PipelineResponseDto = server
+        .get(&format!("/api/v1/management/pipelines/{}", created.id))
+        .await
+        .json();
+    assert_eq!(fetched.description.as_deref(), Some("first"));
+}
+
+#[tokio::test]
+async fn test_create_pipeline_with_redacted_placeholder_is_rejected() {
+    let (server, _pool, _container) = setup_test_environment().await;
+
+    let response = server
+        .post("/api/v1/management/pipelines")
+        .json(&json!({
+            "name": format!("Placeholder Pipeline {}", Uuid::new_v4()),
+            "pipeline_type": "chat",
+            "plugins": [{
+                "plugin_type": "tracing",
+                "config_data": {
+                    "endpoint": "http://trace.example.com",
+                    "api_key": {"type": "literal", "value": REDACTED}
+                }
+            }]
+        }))
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
 }
 
 /*

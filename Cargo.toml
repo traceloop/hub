@@ -55,8 +55,6 @@ sqlx = { version = "0.8", features = ["runtime-tokio-native-tls", "postgres", "m
 
 # OpenAPI documentation dependencies
 utoipa = { version = "5.0.0", features = ["axum_extras", "chrono", "uuid", "openapi_extensions"] }
-utoipa-swagger-ui = { version = "8", features = ["axum"] }
-utoipa-scalar = { version = "0.3.0", features = ["axum"] }
 log = "0.4"
 
 [lib]
