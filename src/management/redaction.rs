@@ -463,6 +463,16 @@ mod tests {
                 .to_vec();
             declared.sort_unstable();
             assert_eq!(secret_fields, declared, "{provider_type}");
+
+            let redacted = config.redacted();
+            assert_eq!(redacted.provider_type(), provider_type);
+            let redacted = serde_json::to_value(&redacted).unwrap();
+            for field in &declared {
+                assert_eq!(
+                    redacted[*field]["value"], REDACTED,
+                    "{provider_type}.{field}"
+                );
+            }
         }
     }
 

@@ -174,20 +174,6 @@ pub struct UpdateProviderRequest {
     pub enabled: Option<bool>,
 }
 
-impl SecretObject {
-    /// Returns a copy safe to return to API callers: a literal's value is replaced with
-    /// [`REDACTED`](super::redaction::REDACTED); references are returned as-is.
-    pub fn redacted(&self) -> Self {
-        match self {
-            Self::Literal { encrypted, .. } => Self::Literal {
-                value: super::redaction::REDACTED.to_string(),
-                encrypted: *encrypted,
-            },
-            other => other.clone(),
-        }
-    }
-}
-
 impl ProviderConfig {
     /// Deserializes a config using the provider's type, avoiding the ambiguity of the
     /// untagged enum (e.g. `{}` would otherwise parse as VertexAI).
@@ -257,32 +243,28 @@ impl ProviderConfig {
         Ok(())
     }
 
-    /// Returns a copy with every literal secret value replaced by the redacted placeholder.
-    pub fn redacted(&self) -> Self {
-        let redact_opt = |s: &Option<SecretObject>| s.as_ref().map(SecretObject::redacted);
+    /// The provider type this config belongs to.
+    pub fn provider_type(&self) -> ProviderType {
         match self {
-            Self::OpenAI(c) => Self::OpenAI(OpenAIProviderConfig {
-                api_key: c.api_key.redacted(),
-                ..c.clone()
-            }),
-            Self::Azure(c) => Self::Azure(AzureProviderConfig {
-                api_key: c.api_key.redacted(),
-                ..c.clone()
-            }),
-            Self::Anthropic(c) => Self::Anthropic(AnthropicProviderConfig {
-                api_key: c.api_key.redacted(),
-            }),
-            Self::Bedrock(c) => Self::Bedrock(BedrockProviderConfig {
-                aws_access_key_id: redact_opt(&c.aws_access_key_id),
-                aws_secret_access_key: redact_opt(&c.aws_secret_access_key),
-                aws_session_token: redact_opt(&c.aws_session_token),
-                ..c.clone()
-            }),
-            Self::VertexAI(c) => Self::VertexAI(VertexAIProviderConfig {
-                api_key: redact_opt(&c.api_key),
-                ..c.clone()
-            }),
+            Self::OpenAI(_) => ProviderType::OpenAI,
+            Self::Azure(_) => ProviderType::Azure,
+            Self::Anthropic(_) => ProviderType::Anthropic,
+            Self::Bedrock(_) => ProviderType::Bedrock,
+            Self::VertexAI(_) => ProviderType::VertexAI,
         }
+    }
+
+    /// Returns a copy with every literal secret value replaced by the redacted placeholder.
+    ///
+    /// Uses the same JSON walker as pipeline configs, so a secret field added to a provider
+    /// config is redacted without being listed here.
+    pub fn redacted(&self) -> Self {
+        let mut value = serde_json::to_value(self).expect("a provider config serializes to JSON");
+        super::redaction::redact_literal_secrets(&mut value);
+        // Redaction only swaps a literal's string `value` for another string, so the result
+        // parses back into the same variant.
+        Self::from_json(&self.provider_type(), value)
+            .expect("a redacted provider config parses as its own type")
     }
 }
 
