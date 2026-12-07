@@ -1158,6 +1158,38 @@ async fn test_bedrock_without_keys_or_iam_role_is_rejected() {
 }
 
 #[tokio::test]
+async fn test_vertexai_config_the_gateway_cannot_build_is_rejected() {
+    let (client, _pool, _container) = setup_test_environment().await;
+
+    let create = |name: &'static str, config: serde_json::Value| {
+        client
+            .post("/api/v1/management/providers")
+            .json(&json!({"name": name, "provider_type": "vertexai", "config": config}))
+    };
+    let no_location = create("vertex-no-location", json!({"project_id": "p"})).await;
+    assert_eq!(no_location.status_code(), StatusCode::BAD_REQUEST);
+    let bad_location = create(
+        "vertex-bad-location",
+        json!({"project_id": "p", "location": "us-central1/../x"}),
+    )
+    .await;
+    assert_eq!(bad_location.status_code(), StatusCode::BAD_REQUEST);
+
+    let created = create(
+        "vertex-ok",
+        json!({"project_id": "p", "location": "us-central1"}),
+    )
+    .await;
+    assert_eq!(created.status_code(), StatusCode::CREATED);
+    let id = created.json::<ProviderResponse>().id;
+    let put_response = client
+        .put(&format!("/api/v1/management/providers/{id}"))
+        .json(&json!({"config": {"project_id": "p"}}))
+        .await;
+    assert_eq!(put_response.status_code(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn test_update_provider_cannot_redirect_stored_secret() {
     let (client, pool, _container) = setup_test_environment().await;
     let config = ProviderConfig::OpenAI(OpenAIProviderConfig {

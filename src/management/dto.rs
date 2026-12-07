@@ -223,15 +223,36 @@ impl ProviderConfig {
     ///
     /// Bedrock needs either both AWS keys or `use_iam_role: true`: the gateway has no other
     /// way to authenticate, and fails when it builds the client for a config with neither.
+    ///
+    /// VertexAI needs either `api_key` or both `project_id` and `location`, and a `location`
+    /// the gateway accepts: it panics when it builds the provider otherwise.
     pub fn validate(&self) -> Result<(), String> {
-        if let Self::Bedrock(c) = self {
-            let has_keys = c.aws_access_key_id.is_some() && c.aws_secret_access_key.is_some();
-            if !has_keys && c.use_iam_role != Some(true) {
-                return Err(
-                    "set both `aws_access_key_id` and `aws_secret_access_key`, or `use_iam_role: true`"
-                        .to_string(),
-                );
+        match self {
+            Self::Bedrock(c) => {
+                let has_keys = c.aws_access_key_id.is_some() && c.aws_secret_access_key.is_some();
+                if !has_keys && c.use_iam_role != Some(true) {
+                    return Err(
+                        "set both `aws_access_key_id` and `aws_secret_access_key`, or `use_iam_role: true`"
+                            .to_string(),
+                    );
+                }
             }
+            Self::VertexAI(c) => {
+                fn non_empty(s: &Option<String>) -> Option<&str> {
+                    s.as_deref().filter(|s| !s.is_empty())
+                }
+                let location = non_empty(&c.location);
+                if c.api_key.is_none() && (non_empty(&c.project_id).is_none() || location.is_none())
+                {
+                    return Err("set `api_key`, or both `project_id` and `location`".to_string());
+                }
+                if let Some(location) = location {
+                    crate::providers::vertexai::provider::VertexAIProvider::validate_location(
+                        location,
+                    )?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -632,6 +653,44 @@ impl From<PipelineDto> for PipelineResponseDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_vertexai_validate_rejects_configs_the_gateway_cannot_build() {
+        let vertex = |project_id: Option<&str>, location: Option<&str>, api_key: bool| {
+            ProviderConfig::VertexAI(VertexAIProviderConfig {
+                project_id: project_id.map(str::to_string),
+                location: location.map(str::to_string),
+                credentials_path: None,
+                api_key: api_key.then(|| SecretObject::literal("key".to_string())),
+            })
+        };
+
+        assert!(
+            vertex(Some("proj"), Some("us-central1"), false)
+                .validate()
+                .is_ok()
+        );
+        assert!(vertex(None, None, true).validate().is_ok());
+        assert!(vertex(Some(""), Some(""), true).validate().is_ok());
+
+        // Without an API key, the gateway needs both project and location.
+        assert!(vertex(None, None, false).validate().is_err());
+        assert!(vertex(Some("proj"), None, false).validate().is_err());
+        assert!(vertex(Some("proj"), Some(""), false).validate().is_err());
+        assert!(
+            vertex(Some(""), Some("us-central1"), false)
+                .validate()
+                .is_err()
+        );
+
+        // A location the gateway would refuse, with or without an API key.
+        assert!(
+            vertex(Some("proj"), Some("us/central1"), false)
+                .validate()
+                .is_err()
+        );
+        assert!(vertex(None, Some("us central1"), true).validate().is_err());
+    }
 
     #[test]
     fn test_provider_response_redacts_literal_secrets() {
