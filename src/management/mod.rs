@@ -2,6 +2,7 @@ pub mod api;
 pub mod db;
 pub mod dto;
 pub mod errors;
+pub mod redaction;
 pub mod services;
 pub mod state;
 

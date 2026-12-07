@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM hub_llmgateway_pipelines WHERE id = $1",
+  "query": "\n            SELECT id, name, pipeline_type, description, enabled, created_at, updated_at\n            FROM hub_llmgateway_pipelines\n            WHERE id = $1\n            FOR UPDATE\n            ",
   "describe": {
     "columns": [
       {
@@ -54,5 +54,5 @@
       false
     ]
   },
-  "hash": "f4dc97d78e5d3750a9a76b1b6c4bdc38f3d21b3b0458aa025d470e1aabd51ef7"
+  "hash": "b95b590c840eab5e2ffe1837069d74abd769bca67cfcb1a2c430dbddde980c35"
 }

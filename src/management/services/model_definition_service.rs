@@ -5,8 +5,8 @@ use crate::management::{
         provider_repository::ProviderRepository,
     },
     dto::{
-        CreateModelDefinitionRequest, ModelDefinitionResponse, ProviderResponse, ProviderType,
-        UpdateModelDefinitionRequest,
+        CreateModelDefinitionRequest, ModelDefinitionResponse, ProviderDto, ProviderResponse,
+        ProviderType, UpdateModelDefinitionRequest,
     },
     errors::ApiError,
 };
@@ -64,7 +64,7 @@ impl ModelDefinitionService {
                 ))
             })?;
 
-        let provider_response = ProviderResponse {
+        let provider_response: ProviderResponse = ProviderDto {
             id: provider_db.id,
             name: provider_db.name,
             provider_type: provider_type_enum,
@@ -72,7 +72,8 @@ impl ModelDefinitionService {
             enabled: provider_db.enabled,
             created_at: provider_db.created_at,
             updated_at: provider_db.updated_at,
-        };
+        }
+        .into();
 
         Ok(ModelDefinitionResponse {
             id: db_model.id,
