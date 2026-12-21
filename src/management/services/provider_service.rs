@@ -79,14 +79,13 @@ impl ProviderService {
             ApiError::NotFound(format!("Provider with ID {id} not found to update."))
         })?;
 
-        if let Some(new_name) = &request.name {
-            if new_name != &existing_provider.name
-                && self.repo.find_by_name(new_name).await?.is_some()
-            {
-                return Err(ApiError::Conflict(format!(
-                    "Another provider with name '{new_name}' already exists."
-                )));
-            }
+        if let Some(new_name) = &request.name
+            && new_name != &existing_provider.name
+            && self.repo.find_by_name(new_name).await?.is_some()
+        {
+            return Err(ApiError::Conflict(format!(
+                "Another provider with name '{new_name}' already exists."
+            )));
         }
 
         let config = request

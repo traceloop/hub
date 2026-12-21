@@ -156,23 +156,22 @@ impl ModelDefinitionService {
         })?;
 
         // If key is being updated, check for uniqueness
-        if let Some(key) = &data.key {
-            if let Some(existing_by_key) = self.repo.find_by_key(key).await? {
-                if existing_by_key.id != id {
-                    return Err(ApiError::Conflict(format!(
-                        "Model Definition key '{key}' already exists"
-                    )));
-                }
-            }
+        if let Some(key) = &data.key
+            && let Some(existing_by_key) = self.repo.find_by_key(key).await?
+            && existing_by_key.id != id
+        {
+            return Err(ApiError::Conflict(format!(
+                "Model Definition key '{key}' already exists"
+            )));
         }
 
         // If provider_id is being updated, check if it exists
-        if let Some(provider_id) = data.provider_id {
-            if self.provider_repo.find_by_id(provider_id).await?.is_none() {
-                return Err(ApiError::ValidationError(format!(
-                    "Provider with ID {provider_id} does not exist"
-                )));
-            }
+        if let Some(provider_id) = data.provider_id
+            && self.provider_repo.find_by_id(provider_id).await?.is_none()
+        {
+            return Err(ApiError::ValidationError(format!(
+                "Provider with ID {provider_id} does not exist"
+            )));
         }
 
         let updated_db_model = self.repo.update(id, &data).await?;

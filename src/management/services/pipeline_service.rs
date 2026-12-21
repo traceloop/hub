@@ -203,15 +203,14 @@ impl PipelineService {
         })?;
 
         // Validate new name uniqueness if name is being changed
-        if let Some(new_name) = &request.name {
-            if let Some(found_pipeline_by_name) = self.repo.find_pipeline_by_name(new_name).await? {
-                if found_pipeline_by_name.id != id {
-                    // It's a different pipeline with the same new name
-                    return Err(ApiError::Conflict(format!(
-                        "Pipeline name '{new_name}' already exists"
-                    )));
-                }
-            }
+        if let Some(new_name) = &request.name
+            && let Some(found_pipeline_by_name) = self.repo.find_pipeline_by_name(new_name).await?
+            && found_pipeline_by_name.id != id
+        {
+            // It's a different pipeline with the same new name
+            return Err(ApiError::Conflict(format!(
+                "Pipeline name '{new_name}' already exists"
+            )));
         }
 
         // Only validate plugins if they are provided in the request

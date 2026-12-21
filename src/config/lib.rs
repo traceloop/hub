@@ -109,10 +109,10 @@ fn parse_env_var_bool(var: &str) -> Option<bool> {
 
 pub fn get_trace_content_enabled() -> bool {
     // Always check environment variable first (useful for database mode)
-    if let Ok(env_value) = std::env::var("TRACE_CONTENT_ENABLED") {
-        if let Some(val) = parse_env_var_bool(&env_value) {
-            return val;
-        }
+    if let Ok(env_value) = std::env::var("TRACE_CONTENT_ENABLED")
+        && let Some(val) = parse_env_var_bool(&env_value)
+    {
+        return val;
     }
     // Fall back to config value or default true
     *TRACE_CONTENT_ENABLED.get_or_init(|| true)

@@ -87,13 +87,12 @@ impl Provider for OpenAIProvider {
     ) -> Result<ChatCompletionResponse, StatusCode> {
         // Validate legacy `reasoning` only when top-level `reasoning_effort` isn't set,
         // mirroring the construction precedence in OpenAIChatCompletionRequest::from.
-        if payload.reasoning_effort.is_none() {
-            if let Some(reasoning) = &payload.reasoning {
-                if let Err(e) = reasoning.validate() {
-                    tracing::error!("Invalid reasoning config: {}", e);
-                    return Err(StatusCode::BAD_REQUEST);
-                }
-            }
+        if payload.reasoning_effort.is_none()
+            && let Some(reasoning) = &payload.reasoning
+            && let Err(e) = reasoning.validate()
+        {
+            tracing::error!("Invalid reasoning config: {}", e);
+            return Err(StatusCode::BAD_REQUEST);
         }
 
         // Convert to OpenAI-specific request format
