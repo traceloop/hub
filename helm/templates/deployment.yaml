@@ -27,7 +27,15 @@ spec:
       # OSS mode - keep existing init container for config processing
       initContainers:
         - name: config-init
-          image: busybox:latest
+          image: {{ .Values.configInit.image | quote }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.configInit.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command: ["sh", "-c"]
           args:
             - |
