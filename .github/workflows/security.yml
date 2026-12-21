@@ -22,6 +22,9 @@ jobs:
       dockerfile: Dockerfile
       docker_context: "."
       platforms: "amd64,arm64"
+      scan_helm_chart: true
+      helm_chart_path: "helm/"
+      helm_chart_name: "hub"
 
   trivy-migrations:
     permissions:
