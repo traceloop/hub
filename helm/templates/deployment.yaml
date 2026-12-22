@@ -26,13 +26,14 @@ spec:
       {{- if not .Values.management.enabled }}
       # OSS mode - keep existing init container for config processing
       initContainers:
+        {{- $configInit := .Values.configInit | default dict }}
         - name: config-init
-          image: {{ .Values.configInit.image | quote }}
-          {{- with .Values.securityContext }}
+          image: {{ $configInit.image | default "busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5" | quote }}
+          {{- with $configInit.securityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.configInit.resources }}
+          {{- with $configInit.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}

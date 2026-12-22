@@ -25,7 +25,7 @@ spec:
       containers:
         - name: migrations
           image: "{{ .Values.management.migrations.image.repository }}:{{ .Values.management.migrations.image.tag | default .Chart.Version }}"
-          {{- with .Values.securityContext }}
+          {{- with ((.Values.management).migrations).securityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}

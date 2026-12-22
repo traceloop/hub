@@ -22,9 +22,15 @@ serviceAccountName: ""
 
 podAnnotations: {}
 
-# Pod-level security context. Applied to the hub Deployment and the migrations Job.
-# The images run as the distroless "nonroot" user (65532). Override per environment
-# as needed; set a key to null to remove it.
+# Security contexts. The images run as the distroless "nonroot" user (65532).
+# Every value can be overridden per environment. To remove a default key, set it to
+# null; an empty map ({}) does NOT clear the defaults, because Helm merges maps.
+# Note: container-level settings take precedence over podSecurityContext. If you
+# use a custom pod-level UID/GID or seccomp profile, set the matching keys in the
+# container-level blocks below (securityContext, configInit.securityContext,
+# management.migrations.securityContext) too, or set them to null.
+
+# Pod-level security context for the hub Deployment and the migrations Job.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -32,8 +38,7 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# Container-level security context. Applied to the hub container, the config-init
-# init container and the migrations container.
+# Container-level security context for the hub container only.
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
@@ -49,6 +54,18 @@ securityContext:
 # Init container that renders config.yaml from the ConfigMap (config mode only).
 configInit:
   image: busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+  # Container-level security context for the config-init container.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault
   resources:
     limits:
       cpu: 50m
@@ -180,6 +197,18 @@ management:
     image:
       repository: "docker.io/traceloop/hub-migrations"
       # tag will default to chart version
+    # Container-level security context for the migrations container.
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      capabilities:
+        drop:
+          - ALL
+      seccompProfile:
+        type: RuntimeDefault
     resources:
       limits:
         cpu: 200m
