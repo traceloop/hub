@@ -120,12 +120,11 @@ impl OtelTracer {
                 if let Some(existing_choice) =
                     completion.choices.get_mut(chunk_choice.index as usize)
                 {
-                    if let Some(content) = &chunk_choice.delta.content {
-                        if let Some(ChatMessageContent::String(existing_content)) =
+                    if let Some(content) = &chunk_choice.delta.content
+                        && let Some(ChatMessageContent::String(existing_content)) =
                             &mut existing_choice.message.content
-                        {
-                            existing_content.push_str(content);
-                        }
+                    {
+                        existing_content.push_str(content);
                     }
                     if chunk_choice.finish_reason.is_some() {
                         existing_choice.finish_reason = chunk_choice.finish_reason.clone();

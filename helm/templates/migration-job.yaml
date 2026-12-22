@@ -18,9 +18,17 @@ spec:
         app.kubernetes.io/component: migrations
     spec:
       restartPolicy: Never
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: migrations
           image: "{{ .Values.management.migrations.image.repository }}:{{ .Values.management.migrations.image.tag | default .Chart.Version }}"
+          {{- with ((.Values.management).migrations).securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: POSTGRES_DATABASE_HOST
               {{- if .Values.management.database.configMapName }}

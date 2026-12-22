@@ -1,9 +1,32 @@
-FROM rust:1.88-trixie AS builder
+FROM rust:1.91.1-trixie@sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad AS builder
 
-# Install sqlx-cli with version that's compatible with edition2021 and TLS support
-RUN cargo install sqlx-cli --version 0.8.6 --no-default-features --features postgres,native-tls --locked
+# cargo-auditable embeds the dependency list in the binary so image scanners
+# (e.g. Trivy) can report vulnerable Rust crates.
+RUN cargo install cargo-auditable --version 0.7.8 --locked
 
-FROM gcr.io/distroless/cc-debian13:debug-nonroot AS runtime
+# Build sqlx-cli 0.8.6 (postgres + native-tls) from its published source, verified
+# by checksum. Its published Cargo.lock pins dependencies with known vulnerabilities,
+# so only those are moved to patched releases within their semver ranges (every
+# changed package is pinned with --precise to keep the build reproducible), and the
+# binary is then built with --locked against that lockfile.
+ARG SQLX_CLI_VERSION=0.8.6
+ARG SQLX_CLI_SHA256=4ddab32a90a16a1c7c9265f410761341cbbc70b27fe7f9563f41ae5c2b4ef1c4
+WORKDIR /build/sqlx-cli
+RUN curl -fsSL "https://static.crates.io/crates/sqlx-cli/sqlx-cli-${SQLX_CLI_VERSION}.crate" -o /tmp/sqlx-cli.crate \
+    && echo "${SQLX_CLI_SHA256}  /tmp/sqlx-cli.crate" | sha256sum -c - \
+    && tar -xzf /tmp/sqlx-cli.crate --strip-components=1 \
+    && rm /tmp/sqlx-cli.crate
+RUN cargo update -p openssl --precise 0.10.80 \
+    && cargo update -p openssl-sys --precise 0.9.119 \
+    && cargo update -p openssl-src --precise 400.1.0+4.1.0 \
+    && cargo update -p tokio --precise 1.43.4 \
+    && cargo update -p bytes --precise 1.11.1 \
+    && cargo update -p rand@0.8.5 --precise 0.8.6 \
+    && cargo update -p rsa --precise 0.9.10 \
+    && cargo update -p num-bigint-dig --precise 0.8.6
+RUN cargo auditable install --path . --locked --no-default-features --features postgres,native-tls
+
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:c366020d90478ea2a9deee4bc99aac7517a43728d717cf3b5e1c9b61a996b68f AS runtime
 
 # Copy sqlx-cli from builder
 COPY --from=builder /usr/local/cargo/bin/sqlx /usr/local/bin/sqlx

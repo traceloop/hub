@@ -49,14 +49,6 @@ pub struct Usage {
     pub output_tokens: u32,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
-pub(crate) struct InputSchemaTyped {
-    #[serde(rename = "type")]
-    pub r#type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub properties: Option<serde_json::Value>,
-}
-
 pub(crate) type InputSchema = serde_json::Value;
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -104,13 +96,13 @@ impl From<ChatCompletionRequest> for AnthropicChatCompletionRequest {
             });
 
         // Add reasoning prompt if reasoning is requested
-        if let Some(reasoning_config) = &request.reasoning {
-            if let Some(thinking_prompt) = reasoning_config.to_thinking_prompt() {
-                system = Some(match system {
-                    Some(existing) => format!("{existing}\n\n{thinking_prompt}"),
-                    None => thinking_prompt,
-                });
-            }
+        if let Some(reasoning_config) = &request.reasoning
+            && let Some(thinking_prompt) = reasoning_config.to_thinking_prompt()
+        {
+            system = Some(match system {
+                Some(existing) => format!("{existing}\n\n{thinking_prompt}"),
+                None => thinking_prompt,
+            });
         }
 
         let messages: Vec<ChatCompletionMessage> = request
